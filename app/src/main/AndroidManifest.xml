@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.chekayo.feishuantirecall"
-    android:versionCode="38"
-    android:versionName="1.8.16">
+    android:versionCode="39"
+    android:versionName="1.8.17">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -61,18 +61,5 @@
             </intent-filter>
         </receiver>
 
-        <!-- 组织架构自动巡游:AccessibilityService 跑在模块自己的进程 -->
-        <service
-            android:name=".OrgWalkerService"
-            android:label="FeishuKit 组织巡游"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/accessibility_service_config" />
-        </service>
     </application>
 </manifest>

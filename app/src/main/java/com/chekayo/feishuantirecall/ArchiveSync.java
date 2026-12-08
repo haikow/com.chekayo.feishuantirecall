@@ -16,9 +16,9 @@ import java.util.UUID;
 import java.util.zip.GZIPOutputStream;
 
 /**
- * 同事档案副本同步：飞书进程归档写完后，把 profiles.json / resigned_all.json / notif_archive.txt
+ * 同事档案副本同步：飞书进程归档写完后，把 profiles.json / resigned_all.json / employment_events.json
  * 优先经 ContentProvider FD 流式（gzip 压缩 + commitFile）推送到模块目录（规避 Binder 1MB 上限）；
- * 仅对 <= 200KB 的小文件保留 putFile / 显式包名广播兜底。
+ * 仅对 <= 200KB 的小文件保留 经鉴权的 putFile 兜底。
  */
 public final class ArchiveSync {
     public static final String ACTION_PUSH = "com.chekayo.feishuantirecall.ARCHIVE_PUSH";
@@ -38,7 +38,9 @@ public final class ArchiveSync {
         if (!Config.MODULE_PKG.equals(ctx.getPackageName())) {
             com.chekayo.larkresign.ResignTracker.requestRefresh("打开离职名单");
         } else {
+            ArchiveScope selected = ArchiveRuntime.current(ctx);
             for (String pkg : Config.knownHostPackages()) {
+                if (selected != null && !selected.source.equals(pkg)) continue;
                 try {
                     Intent i = new Intent(ACTION_REFRESH);
                     i.setPackage(pkg);
@@ -54,7 +56,9 @@ public final class ArchiveSync {
         try {
             Context c = ctx != null ? ctx.getApplicationContext() : Config.appContextForSync();
             if (c == null) return;
+            ArchiveScope selected = ArchiveRuntime.current(ctx);
             for (String pkg : Config.knownHostPackages()) {
+                if (selected != null && !selected.source.equals(pkg)) continue;
                 try {
                     Intent i = new Intent(ACTION_PULL);
                     i.setPackage(pkg);
@@ -65,65 +69,57 @@ public final class ArchiveSync {
     }
 
     /** 将飞书侧档案文件推送到模块副本目录。name 仅接受 *.json / *.txt。 */
-    public static void pushToModule(String name) {
+    public static boolean pushToModule(String name) {
         try {
-            if (name == null || !name.matches("[A-Za-z0-9_]+\\.(json|txt)")) return;
+            if (name == null || !name.matches("[A-Za-z0-9_]+\\.(json|txt)")) return false;
             Context c = Config.appContextForSync();
-            if (c == null) { Diag.w("档案同步: Application 未就绪 " + name); return; }
-            String uid = AccountPaths.currentUid;
-            File f = findLarkFile(c, uid, name);
+            if (c == null) { Diag.w("档案同步: Application 未就绪 " + name); return false; }
+            ArchiveScope scope = ArchiveRuntime.current(c);
+            if (scope == null || !ArchiveRuntime.isCurrent(scope)) return false;
+            File f = new File(scope.directory(c.getFilesDir()), name);
             if (f == null || !f.exists() || f.length() == 0) {
-                Diag.w("档案同步: 找不到当前账号文件 " + name + " root=" + c.getFilesDir());
-                return;
+                Diag.once("档案当前范围尚无此类数据，等待采集后同步");
+                return false;
             }
-            String relative = name.endsWith(".json") ? "resign_tracker/" + name : name;
-            File scoped = new File(c.getFilesDir(), "accounts/" + AccountPaths.safeUid(uid) + "/" + relative);
-            if (!f.equals(scoped)) uid = null; // 旧全局数据没有可靠账号归属。
             long fileLen = f.length();
             if (fileLen > MAX_ARCHIVE_BYTES) {
                 Diag.w("档案同步: 文件超过 16MB 上限，跳过 " + name + " bytes=" + fileLen);
-                return;
+                return false;
             }
 
             // 1) 主路径：FD 流式（gzip 压缩写入 staging 文件，再 commitFile 原子落盘），不走 Binder 字节数组
-            if (pushViaProviderStream(c, f, uid, name)) {
-                return;
+            if (pushViaProviderStream(c, f, scope, name)) {
+                return true;
             }
 
-            // 2) 回落路径：仅 <= 200KB 小文件尝试 putFile 或显式广播，避免 TransactionTooLargeException
+            // 2) 回落路径：仅 <= 200KB 小文件尝试 putFile，避免 TransactionTooLargeException
             if (fileLen > SMALL_FALLBACK_LIMIT) {
-                Diag.w("档案同步: Provider 流式通道不可用且文件超过 200KB，跳过广播 " + name + " bytes=" + fileLen);
-                return;
+                Diag.w("档案同步: Provider 流式通道不可用且文件超过 200KB，等待下次重试 " + name + " bytes=" + fileLen);
+                return false;
             }
             byte[] data = Config.readBytes(f);
             if (data == null || data.length == 0 || data.length > SMALL_FALLBACK_LIMIT) {
                 Diag.w("档案同步: 读取源文件失败或超限 " + name + " length=" + fileLen);
-                return;
+                return false;
             }
             try {
-                Bundle extras = new Bundle();
+                if (!ArchiveRuntime.isCurrent(scope)) return false;
+                Bundle extras = ArchiveRuntime.bundle(scope);
                 extras.putByteArray("data", data);
-                extras.putString("uid", uid);
                 Bundle result = c.getContentResolver().call(ConfigProvider.URI, "putFile", name, extras);
                 if (result != null && result.getBoolean("ok")) {
-                    Diag.w("档案同步: putFile 已确认 " + name + " bytes=" + data.length + " scoped=" + (uid != null));
-                    return;
+                    Diag.w("档案同步: putFile 已确认 " + name + " bytes=" + data.length + " scoped=" + true);
+                    return true;
                 }
             } catch (Throwable t) {
-                android.util.Log.w("fucklark", "档案 Provider putFile 失败，回落广播", t);
+                android.util.Log.w("fucklark", "档案 Provider putFile 失败，等待重试", t);
             }
-            Intent i = new Intent(ACTION_PUSH);
-            i.setComponent(new android.content.ComponentName(Config.MODULE_PKG,
-                    "com.chekayo.feishuantirecall.ArchiveSync$Receiver"));
-            i.putExtra("name", name);
-            i.putExtra("data", data);
-            i.putExtra("uid", uid);
-            c.sendBroadcast(i);
-            Diag.w("档案同步: Provider 未确认，已发送显式副本广播 " + name + " bytes=" + data.length);
-        } catch (Throwable error) { Diag.w("档案同步失败 " + name + " " + error); }
+            Diag.once("档案同步未获确认，保留当前范围文件等待重试");
+        } catch (Throwable error) { Diag.w("档案同步失败 " + name + " " + error.getClass().getSimpleName()); }
+        return false;
     }
 
-    private static boolean pushViaProviderStream(Context c, File src, String uid, String name) {
+    private static boolean pushViaProviderStream(Context c, File src, ArchiveScope scope, String name) {
         try {
             String token = UUID.randomUUID().toString().replace("-", "");
             Uri stageUri = Uri.parse("content://" + ConfigProvider.AUTHORITY + "/archive_stage/" + token);
@@ -150,13 +146,13 @@ public final class ArchiveSync {
                 try { raw.close(); } catch (Throwable ignored) {}
             }
             if (rawBytes == 0) return false;
-            Bundle extras = new Bundle();
+            if (!ArchiveRuntime.isCurrent(scope)) return false;
+            Bundle extras = ArchiveRuntime.bundle(scope);
             extras.putString("token", token);
-            extras.putString("uid", uid);
             extras.putBoolean("gzip", true);
             Bundle result = c.getContentResolver().call(ConfigProvider.URI, "commitFile", name, extras);
             if (result != null && result.getBoolean("ok")) {
-                Diag.w("档案同步: FD流式已确认 " + name + " bytes=" + rawBytes + " scoped=" + (uid != null));
+                Diag.w("档案同步: FD流式已确认 " + name + " bytes=" + rawBytes + " scoped=" + true);
                 return true;
             }
         } catch (Throwable t) {
@@ -170,38 +166,19 @@ public final class ArchiveSync {
     /** 后台消息存档（文本日志），供桌面统计条数。 */
     public static void pushNotifArchive() { pushToModule("notif_archive.txt"); }
 
-    /** 一次把档案 + 离职名单 + 通知存档都推过去。 */
-    public static void pushAll() {
-        pushProfiles();
-        pushResigned();
-        pushNotifArchive();
-    }
-
-    private static File findLarkFile(Context context, String uid, String name) {
-        String relative = name.endsWith(".json") ? "resign_tracker/" + name : name;
-        File scoped = new File(context.getFilesDir(), "accounts/" + AccountPaths.safeUid(uid) + "/" + relative);
-        if (scoped.isFile()) return scoped;
-        // 旧安装仅有全局文件时沿用兼容副本，不读取其他宿主或账号的目录。
-        File legacy = new File(context.getFilesDir(), relative);
-        return legacy.isFile() ? legacy : null;
+    /** 一次把当前范围的档案、离职名单和提醒事件推过去。 */
+    public static boolean pushAll() {
+        boolean profiles = pushToModule("profiles.json");
+        boolean resigned = pushToModule("resigned_all.json");
+        boolean events = pushToModule("employment_events.json");
+        boolean organization = pushToModule("organization_tree.json");
+        return profiles && resigned && events && organization;
     }
 
     /** 模块进程接收小文件档案推送并落盘（manifest 注册）。 */
     public static class Receiver extends BroadcastReceiver {
         @Override public void onReceive(Context context, Intent intent) {
-            try {
-                if (context == null || intent == null) return;
-                if (!ACTION_PUSH.equals(intent.getAction())) return;
-                String name = intent.getStringExtra("name");
-                byte[] data = intent.getByteArrayExtra("data");
-                String uid = intent.getStringExtra("uid");
-                if (name == null || !name.matches("[A-Za-z0-9_]+\\.(json|txt)")) return;
-                if (data == null || data.length == 0 || data.length > MAX_BROADCAST_RECV_BYTES) return;
-                ArchiveReplicaStore.save(context.getFilesDir(), uid, name, data);
-                android.util.Log.i("fucklark", "ArchiveSync.recv " + name + " bytes=" + data.length);
-            } catch (Throwable t) {
-                android.util.Log.w("fucklark", "ArchiveSync.recv err " + t);
-            }
+            // 无法可靠校验发送 UID 的旧广播上传已停用；仅接受鉴权 Provider 提交。
         }
     }
 }

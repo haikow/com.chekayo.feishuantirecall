@@ -13,7 +13,7 @@ final class ResignedArchive {
             String id = ids.next();
             if (!ProfileBulk.isValidStoredKey(id)) continue;
             JSONObject profile = profiles.optJSONObject(id);
-            if (profile == null || !profile.optBoolean("is_resigned", false)) continue;
+            if (profile == null || !profile.optBoolean("is_resigned", false) && !profile.optBoolean("legacy_was_resigned", false)) continue;
             if (profile.optInt("chatter_type", 0) == DataViews.CHATTER_TYPE_BOT) continue;
             JSONObject entry = result.optJSONObject(id);
             if (entry == null) {
@@ -23,10 +23,18 @@ final class ResignedArchive {
                 entry.put("first_seen", observed);
             }
             entry.put("id", id);
-            for (String key : new String[] {"name", "en_us_name", "tenant_id"}) {
+            for (String key : new String[] {"name", "en_us_name", "tenant_id", "department", "position", "employee_id", "leader", "leader_id"}) {
                 String value = profile.optString(key, "");
                 if (!value.isEmpty()) entry.put(key, value);
             }
+            long resignedAt = profile.optBoolean("is_resigned", false)
+                    ? profile.optLong("resigned_at", profile.optLong("update_time", 0)) : profile.optLong("legacy_resigned_at", 0);
+            if (resignedAt > 0) {
+                entry.put("update_time", resignedAt);
+                entry.put("resigned_at", resignedAt);
+            }
+            if (profile.has("is_frozen")) entry.put("is_frozen", profile.optBoolean("is_frozen"));
+            if (profile.optBoolean("legacy_was_resigned", false)) entry.put("legacy_imported", true);
             long observed = Math.max(profile.optLong("roster_at", 0), profile.optLong("bulk_at", 0));
             if (observed > entry.optLong("last_seen", 0)) entry.put("last_seen", observed);
             result.put(id, entry);

@@ -30,13 +30,13 @@ import org.json.JSONObject;
 public class ProfileBulk {
 
     // section 标识 -> profiles.json 字段名 (与 ProfileCapture / 离职名单 UI 对齐)
-    static final String SEC_DEPT   = "B-DEPARTMENT";
-    static final String SEC_EMAIL  = "B-ENTERPRISE-EMAIL";
-    static final String SEC_JOBNO  = "B-JOBNUMBER";
-    static final String SEC_TITLE  = "B-JOB-TITLE";
-    static final String SEC_LEADER = "B-LEADER";
-    static final String SEC_PHONE  = "B-PHONE";
-    static final String SEC_NICK   = "B-CHATGROUPNICKNAME";
+    public static final String SEC_DEPT   = "B-DEPARTMENT";
+    public static final String SEC_EMAIL  = "B-ENTERPRISE-EMAIL";
+    public static final String SEC_JOBNO  = "B-JOBNUMBER";
+    public static final String SEC_TITLE  = "B-JOB-TITLE";
+    public static final String SEC_LEADER = "B-LEADER";
+    public static final String SEC_PHONE  = "B-PHONE";
+    public static final String SEC_NICK   = "B-CHATGROUPNICKNAME";
 
     /** 解析 JSONL, 批量并入 profiles.json。返回本次处理的行数。 */
     public static int merge(File jsonl, File profilesJson) throws Exception {
@@ -49,6 +49,95 @@ public class ProfileBulk {
      */
     public static int mergeRoster(File jsonl, File profilesJson) throws Exception {
         return mergeInternal(jsonl, profilesJson, false, "roster_at");
+    }
+
+    /** 合并 SDK 通讯录响应，保留成员状态与聊天者更新时刻；离职者以 update_time 作为离职时间。 */
+    public static int mergeApiRoster(JSONArray rows, File profilesJson) throws Exception {
+        if (rows == null || rows.length() == 0) return 0;
+        HashMap<String, Integer> tenantCounts = new HashMap<String, Integer>();
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row == null || parseChatterType(row.optString("chatter_type", "")) == 2) continue;
+            String tenant = row.optString("tenant_id", "").trim();
+            if (tenant.isEmpty() || "0".equals(tenant)) continue;
+            Integer count = tenantCounts.get(tenant);
+            tenantCounts.put(tenant, count == null ? 1 : count + 1);
+        }
+        String homeTenant = null;
+        int homeCount = -1;
+        for (Map.Entry<String, Integer> entry : tenantCounts.entrySet()) {
+            if (entry.getValue() > homeCount) {
+                homeTenant = entry.getKey();
+                homeCount = entry.getValue();
+            }
+        }
+        long now = System.currentTimeMillis();
+        synchronized (Config.PROFILES_LOCK) {
+            JSONObject all = profilesJson.exists() && profilesJson.length() > 0
+                    ? new JSONObject(readFile(profilesJson)) : new JSONObject();
+            pruneCorruptedEntries(all);
+            JSONObject before = new JSONObject(all.toString());
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject row = rows.optJSONObject(i);
+                if (row == null) continue;
+                String uid = row.optString("id", "").trim();
+                if (!isValidNumericUid(uid)) continue;
+                JSONObject rec = all.optJSONObject(uid);
+                if (rec == null) rec = new JSONObject();
+                rec.put("id", uid);
+                for (String key : new String[] {"name", "en_us_name", "alias", "another_name", "tenant_id",
+                        "department", "email", "employee_id", "position", "leader", "leader_id",
+                        "phone", "nickname"}) {
+                    String value = clean(row.optString(key, ""));
+                    if (isPrintableText(value)) rec.put(key, value);
+                }
+                for (String key : new String[] {"department_ids", "department_paths"}) {
+                    JSONArray values = row.optJSONArray(key);
+                    if (values != null && values.length() > 0) rec.put(key, new JSONArray(values.toString()));
+                }
+                if (row.has("is_registered")) rec.put("is_registered", row.optBoolean("is_registered"));
+                if (row.optLong("basic_verified_at") > 0) rec.put("basic_verified_at", row.optLong("basic_verified_at"));
+                if (row.optLong("profile_verified_at") > 0) {
+                    rec.put("profile_verified_at", row.optLong("profile_verified_at"));
+                    rec.put("profile_update_time", row.optLong("profile_update_time"));
+                }
+                String tenant = row.optString("tenant_id", "").trim();
+                if (row.has("is_home")) rec.put("is_home", row.optBoolean("is_home"));
+                else if (homeTenant != null && !tenant.isEmpty() && !"0".equals(tenant))
+                    rec.put("is_home", homeTenant.equals(tenant));
+                long incomingUpdate = parseTimestamp(row.optString("update_time", ""));
+                long storedUpdate = rec.optLong("update_time", 0);
+                boolean older = incomingUpdate > 0 && storedUpdate > incomingUpdate;
+                if (!older && row.has("is_resigned")) {
+                    boolean resigned = row.optBoolean("is_resigned");
+                    rec.put("is_resigned", resigned);
+                    rec.put("employment_status", resigned ? "离职" : "在职");
+                    if (!resigned) rec.remove("resigned_at");
+                }
+                if (!older && row.has("is_frozen")) rec.put("is_frozen", row.optBoolean("is_frozen"));
+                int type = parseChatterType(row.optString("chatter_type", ""));
+                if (type > 0) rec.put("chatter_type", type);
+                String update = row.optString("update_time", "");
+                long updateTime = parseTimestamp(update);
+                if (updateTime > 0 && !older) rec.put("update_time", updateTime);
+                if (rec.optBoolean("is_resigned", false) && rec.optLong("update_time", 0) > 0)
+                    rec.put("resigned_at", rec.optLong("update_time"));
+                rec.put("api_at", now);
+                rec.put("roster_at", now);
+                all.put(uid, rec);
+            }
+            EmploymentEvents.observe(profilesJson, before, all);
+            writeAtomic(profilesJson, all.toString(1));
+            ResignedArchive.update(profilesJson, all);
+        }
+        ArchiveSync.pushProfiles();
+        ArchiveSync.pushResigned();
+        return rows.length();
+    }
+
+    private static long parseTimestamp(String value) {
+        if (value == null) return 0;
+        try { return Long.parseLong(value.trim()); } catch (Throwable ignored) { return 0; }
     }
 
     private static int mergeInternal(File jsonl, File profilesJson, boolean requireBlob, String tsField) throws Exception {
@@ -334,7 +423,7 @@ public class ProfileBulk {
     }
 
     // ── 值化简: 3.7 的 JSON 值 -> 可读文本 ──
-    static String flat(String js) {
+    public static String flat(String js) {
         if (js == null || js.isEmpty()) return "";
         String out = "";
         try {

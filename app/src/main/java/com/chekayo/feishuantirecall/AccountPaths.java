@@ -17,8 +17,8 @@ import java.io.File;
  *   files/accounts/&lt;uid&gt;/leave_log.txt
  *   files/accounts/&lt;uid&gt;/kicked_*.txt
  *
- * 当前账号：优先用 contact.db 路径里的 sdk_storage/&lt;uid&gt;；再尝试最近修改的 sdk_storage 子目录。
- * 认不出时用 "unknown"，行为退回旧全局路径，避免完全不可用。
+ * 档案当前范围由 Passport SDK 的账号、企业及来源应用决定。
+ * 无法确认身份时返回空范围，绝不回退旧全局档案或 unknown 桶。
  */
 public final class AccountPaths {
     public static final String FALLBACK_UID = "unknown";
@@ -33,49 +33,14 @@ public final class AccountPaths {
     public static synchronized void bind(Context ctx, String pkg) {
         if (pkg != null && !pkg.isEmpty()) currentPkg = pkg;
         currentUid = detectUid(ctx);
-        android.util.Log.i("fucklark", "AccountPaths uid=" + currentUid + " pkg=" + currentPkg);
+        android.util.Log.i("fucklark", "档案账号范围已重新校验");
     }
 
     /** 探测当前飞书账号 uid。 */
     public static String detectUid(Context ctx) {
-        // 模块进程没有宿主数据库，使用最后一次成功接收副本的明确账号。
-        if (ctx != null && Config.MODULE_PKG.equals(ctx.getPackageName())) {
-            try {
-                String uid = Config.read(new File(ctx.getFilesDir(), "archive_active_uid.txt")).trim();
-                if (uid.matches("[A-Za-z0-9_-]+") && !FALLBACK_UID.equals(uid)) return uid;
-            } catch (Exception ignored) { }
-            return currentUid == null || currentUid.isEmpty() ? FALLBACK_UID : currentUid;
-        }
-        // 1) contact.db 路径：databases/sdk_storage/<uid>/contact.db
-        try {
-            File data = null;
-            if (ctx != null) data = ctx.getFilesDir().getParentFile();
-            if (data == null) {
-                data = ProfilePaths.dataDir(currentPkg);
-            }
-            File sdk = new File(data, "databases/sdk_storage");
-            File[] subs = sdk.listFiles();
-            if (subs != null && subs.length > 0) {
-                File best = null;
-                long bestT = 0;
-                for (File s : subs) {
-                    if (!s.isDirectory()) continue;
-                    // 仅认含 contact.db 的真账号目录: log/byteview 等杂项目录没有 contact.db,
-                    // 若按目录 mtime 参与竞争会被误选为 uid, 导致数据写进伪账号桶
-                    File db = new File(s, "contact.db");
-                    if (!db.isFile()) continue;
-                    long t = db.lastModified();
-                    if (t >= bestT) { bestT = t; best = s; }
-                }
-                if (best != null) {
-                    String n = best.getName();
-                    if (n.length() > 0 && !".".equals(n) && !"..".equals(n)) return n;
-                }
-            }
-        } catch (Throwable ignored) { }
-        // 2) 已缓存
-        if (currentUid != null && !currentUid.isEmpty()) return currentUid;
-        return FALLBACK_UID;
+        ArchiveScope scope = ArchiveRuntime.current(ctx);
+        currentUid = scope == null ? "" : scope.account;
+        return currentUid.isEmpty() ? FALLBACK_UID : currentUid;
     }
 
     /** 非法路径字符清洗。 */
@@ -101,7 +66,11 @@ public final class AccountPaths {
 
     /** 档案目录 resign_tracker（当前账号）。 */
     public static File resignDir(Context ctx, String pkg, String uid) {
-        return new File(accountRoot(ctx, pkg, uid), "resign_tracker");
+        Context app = ctx != null ? ctx : Config.appContextForSync();
+        ArchiveScope scope = ArchiveRuntime.current(app);
+        File files = app != null ? app.getFilesDir() : ProfilePaths.filesDir(pkg == null ? currentPkg : pkg);
+        if (scope == null || uid != null && !uid.equals(scope.account)) return new File(files, "archive_v2/unavailable");
+        return scope.directory(files);
     }
 
     private static java.util.List<String> candidatePackages(String pkg) {
@@ -125,30 +94,12 @@ public final class AccountPaths {
      * 3) 旧全局路径（兼容历史数据）
      */
     public static File resolveArchive(Context ctx, String pkg, String uid, String name) {
-        java.util.List<String> pkgs = candidatePackages(pkg);
-        String[] uids = { uid, currentUid, FALLBACK_UID };
-        for (String p : pkgs) {
-            if (p == null || p.isEmpty()) continue;
-            for (String u : uids) {
-                if (u == null || u.isEmpty()) continue;
-                File f = accountFile(null, p, u, "resign_tracker/" + name);
-                if (f.exists()) return f;
-            }
-        }
-        // 旧全局
-        for (String p : pkgs) {
-            if (p == null || p.isEmpty()) continue;
-            File f = new File(ProfilePaths.filesDir(p), "resign_tracker/" + name);
-            if (f.exists()) return f;
-        }
-        try {
-            Class<?> c = Class.forName("android.app.ActivityThread");
-            Object app = c.getMethod("currentApplication").invoke(null);
-            if (app instanceof Context && uid != null) {
-                return accountFile((Context) app, pkg, uid, "resign_tracker/" + name);
-            }
-        } catch (Throwable ignored) { }
-        return new File(ProfilePaths.filesDir(pkg == null ? currentPkg : pkg), "resign_tracker/" + name);
+        if (name == null || !name.matches("[A-Za-z0-9_]+\\.(json|txt)")) throw new IllegalArgumentException("Invalid archive name");
+        Context app = ctx != null ? ctx : Config.appContextForSync();
+        File files = app != null ? app.getFilesDir() : ProfilePaths.filesDir(pkg == null ? currentPkg : pkg);
+        ArchiveScope scope = ArchiveRuntime.current(app);
+        // 读取只依据当前 SDK/已通知范围，不允许旧 uid 参数、其他应用、unknown 或全局路径兜底。
+        return new File(scope == null ? new File(files, "archive_v2/unavailable") : scope.directory(files), name);
     }
 
     /**
@@ -159,44 +110,7 @@ public final class AccountPaths {
      * marker 文件保证只跑一次；账号目录已有数据不会丢。
      */
     public static void migrateLegacy(File base) {
-        try {
-            if (base == null || !base.isDirectory()) return;
-            File marker = new File(base, ".legacy_migrated");
-            if (marker.exists()) return;
-            File files = base.getParentFile() != null ? base.getParentFile().getParentFile() : null; // files/
-            if (files == null || !files.isDirectory()) return;
-            File accResign = new File(base, "resign_tracker");
-            File gResign = new File(files, "resign_tracker");
-            mergeJsonOne(new File(gResign, "profiles.json"), new File(accResign, "profiles.json"));
-            mergeJsonOne(new File(gResign, "resigned_all.json"), new File(accResign, "resigned_all.json"));
-            copyIfMissing(new File(gResign, "resigned_latest.json"), new File(accResign, "resigned_latest.json"));
-            prependOne(new File(files, "notif_archive.txt"), new File(base, "notif_archive.txt"));
-            prependOne(new File(files, "leave_log.txt"), new File(base, "leave_log.txt"));
-            File[] top = files.listFiles();
-            if (top != null) for (File k : top) {
-                String n = k.getName();
-                if (k.isFile() && n.startsWith("kicked_") && n.endsWith(".txt")) copyIfMissing(k, new File(base, n));
-            }
-            // 救援 accounts/unknown/ 桶: 旧版本在 uid 未识别时把数据写进了 unknown, 并回正确账号目录
-            File unk = new File(files, "accounts/" + FALLBACK_UID);
-            if (unk.isDirectory() && !new File(unk, ".legacy_migrated").exists()) {
-                File unkResign = new File(unk, "resign_tracker");
-                mergeJsonOne(new File(unkResign, "profiles.json"), new File(accResign, "profiles.json"));
-                mergeJsonOne(new File(unkResign, "resigned_all.json"), new File(accResign, "resigned_all.json"));
-                prependOne(new File(unk, "notif_archive.txt"), new File(base, "notif_archive.txt"));
-                prependOne(new File(unk, "leave_log.txt"), new File(base, "leave_log.txt"));
-                File[] uk = unk.listFiles();
-                if (uk != null) for (File k : uk) {
-                    String n = k.getName();
-                    if (k.isFile() && n.startsWith("kicked_") && n.endsWith(".txt")) copyIfMissing(k, new File(base, n));
-                }
-                try { new File(unk, ".legacy_migrated").createNewFile(); } catch (Throwable ignored) {}
-            }
-            marker.createNewFile();
-            android.util.Log.i("fucklark", "AccountPaths.migrateLegacy done -> " + base);
-        } catch (Throwable t) {
-            android.util.Log.w("fucklark", "migrateLegacy err " + t);
-        }
+        // 旧全局档案和 unknown 桶缺少可靠的来源/账号/企业归属，保留原地，不自动并入任何账号。
     }
 
     /** 账号目录缺文件 → 复制；两边都有 → 按顶层 key 并集合并（保留账号目录已有值）。 */
@@ -293,9 +207,8 @@ public final class AccountPaths {
 
     /** 界面用：当前账号短标签。 */
     public static String label(Context ctx) {
-        String u = currentUid;
-        if (u == null || u.isEmpty()) u = detectUid(ctx);
-        if (u == null || u.isEmpty() || FALLBACK_UID.equals(u)) return "未识别账号";
-        return "账号 " + (u.length() > 12 ? u.substring(0, 12) + "…" : u);
+        ArchiveScope scope = ArchiveRuntime.current(ctx);
+        if (scope == null) return "当前账号或企业尚未确认";
+        return "来源 " + scope.source + " · 账号 " + scope.account + " · 企业 " + scope.tenant;
     }
 }

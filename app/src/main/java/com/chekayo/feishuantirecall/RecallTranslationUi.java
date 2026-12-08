@@ -55,7 +55,7 @@ final class RecallTranslationUi {
             throw new NoSuchFieldException("translation view shape");
         Method bind = RecallBubbleUi.findBind(block, holder);
         Class<?> model = bind.getParameterTypes()[1];
-        Method click = RecallActionGuard.findMethod(block, void.class, holder, model, View.class);
+        Method click = TranslationAnchors.click(block, holder, animation, model, View.class);
         Method longClick = RecallActionGuard.findMethod(block, boolean.class, holder, model, View.class);
         Diag.once("[fucklark] translation chat anchors matched: bind=" + bind.toGenericString()
                 + " click=" + click.toGenericString() + " longClick=" + longClick.toGenericString());

@@ -24,6 +24,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.ZipFile;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * 模块侧权威源：配置 + 同事档案副本。
@@ -62,6 +64,41 @@ public class ConfigProvider extends ContentProvider {
             Config.registerHostPackage(callerPkg);
         }
         try {
+            if ("archiveActivate".equals(method)) {
+                if (Config.MODULE_PKG.equals(callerPkg) || extras == null) throw new SecurityException("Host scope required");
+                ArchiveScope scope = ArchiveRuntime.fromBundle(callerPkg, extras);
+                if (extras.getString("uid") != null && scope == null) throw new SecurityException("Invalid scope");
+                boolean accepted = ArchiveScopeStore.activate(ctx.getFilesDir(), callerPkg, scope, extras.getLong("revision", -1));
+                ArchiveOptions options = ArchiveOptions.read(ctx.getFilesDir());
+                Bundle b = new Bundle(); b.putBoolean("ok", accepted);
+                if (accepted && scope != null) b.putLongArray("acknowledged", EmploymentEvents.acknowledged(scope.directory(ctx.getFilesDir())));
+                b.putBoolean("enabled", options.enabled); b.putInt("minutes", options.minutes); return b;
+            }
+            if ("archiveOptionsSet".equals(method)) {
+                if (extras == null) throw new IllegalArgumentException();
+                ArchiveOptions.save(ctx.getFilesDir(), new ArchiveOptions(extras.getBoolean("enabled", true), extras.getInt("minutes", 60)));
+                Bundle b = new Bundle(); b.putBoolean("ok", true); return b;
+            }
+            if ("archiveLegacyCandidates".equals(method)) {
+                ArchiveScope scope = ArchiveRuntime.fromBundle(callerPkg, extras);
+                if (Config.MODULE_PKG.equals(callerPkg) || !ArchiveScopeStore.accepts(ctx.getFilesDir(), scope))
+                    throw new SecurityException("Current host scope required");
+                int offset = extras.getInt("offset", 0);
+                if (offset < 0) throw new IllegalArgumentException();
+                JSONObject candidates = LegacyArchiveMigration.scan(ctx.getFilesDir(), scope.tenant);
+                java.util.ArrayList<String> ids = LegacyArchiveMigration.keys(candidates);
+                java.util.Collections.sort(ids);
+                JSONArray page = new JSONArray(); int next = Math.min(offset, ids.size()), length = 0;
+                while (next < ids.size() && page.length() < 20) {
+                    JSONObject row = candidates.getJSONObject(ids.get(next));
+                    int size = row.toString().length();
+                    if (length + size > 40000 && page.length() > 0) break;
+                    if (size <= 40000) { page.put(row); length += size; }
+                    next++;
+                }
+                Bundle b = new Bundle(); b.putString("json", page.toString()); b.putInt("next", next);
+                b.putBoolean("more", next < ids.size()); return b;
+            }
             if ("get".equals(method)) {
                 Config.load();
                 RuntimeStatus.report(extras);
@@ -111,7 +148,7 @@ public class ConfigProvider extends ContentProvider {
                 String token = extras.getString("token");
                 if (token == null || !STAGE_TOKEN.matcher(token).matches()) return null;
                 File stageDir = new File(ctx.getFilesDir(), "archive_stage");
-                File stageFile = new File(stageDir, token + ".tmp");
+                File stageFile = new File(stageDir, callerPkg + "_" + token + ".tmp");
                 if (!stageFile.isFile()) {
                     pruneStagingDir(stageDir);
                     return null;
@@ -124,7 +161,7 @@ public class ConfigProvider extends ContentProvider {
                     pruneStagingDir(stageDir);
                 }
                 if (data == null || data.length == 0) return null;
-                ArchiveReplicaStore.save(ctx.getFilesDir(), extras.getString("uid"), arg, data);
+                ArchiveReplicaStore.save(ctx.getFilesDir(), ArchiveRuntime.fromBundle(callerPkg, extras), arg, data);
                 Bundle b = new Bundle();
                 b.putBoolean("ok", true);
                 return b;
@@ -134,7 +171,7 @@ public class ConfigProvider extends ContentProvider {
                 if (!ARCHIVE_NAME.matcher(arg).matches()) return null;
                 byte[] data = extras.getByteArray("data");
                 if (data == null || data.length == 0 || data.length > MAX_PUT_FILE_BYTES) return null;
-                ArchiveReplicaStore.save(ctx.getFilesDir(), extras.getString("uid"), arg, data);
+                ArchiveReplicaStore.save(ctx.getFilesDir(), ArchiveRuntime.fromBundle(callerPkg, extras), arg, data);
                 Bundle b = new Bundle();
                 b.putBoolean("ok", true);
                 return b;
@@ -174,7 +211,7 @@ public class ConfigProvider extends ContentProvider {
             throw new FileNotFoundException("cannot create archive_stage dir");
         }
         pruneStagingDir(stageDir);
-        File stageFile = new File(stageDir, token + ".tmp");
+        File stageFile = new File(stageDir, callerPkg + "_" + token + ".tmp");
         return ParcelFileDescriptor.open(stageFile,
                 ParcelFileDescriptor.MODE_CREATE
                         | ParcelFileDescriptor.MODE_TRUNCATE

@@ -184,6 +184,8 @@ public final class DataMigration {
         if (root == null || !root.isDirectory()) return out;
         addIfFile(out, root, "fucklark_cfg.json");
         addIfFile(out, root, "block_log.json");
+        addIfFile(out, root, "archive_options.json");
+        collectScoped(out, root, new File(root, "archive_v2"), 0);
         addIfFile(out, root, "notif_archive.txt");
         addIfFile(out, root, "leave_log.txt");
         File[] top = root.listFiles();
@@ -239,6 +241,20 @@ public final class DataMigration {
         if (f.isFile()) out.add(new FileItem(f, path));
     }
 
+    private static void collectScoped(List<FileItem> out, File root, File directory, int depth) {
+        if (depth > 7 || !directory.isDirectory()) return;
+        File[] files = directory.listFiles(); if (files == null) return;
+        for (File file : files) {
+            if (file.isDirectory()) collectScoped(out, root, file, depth + 1);
+            else {
+                String path = root.toURI().relativize(file.toURI()).getPath();
+                if (allowedScoped(path)) out.add(new FileItem(file, path));
+            }
+        }
+    }
+    private static boolean allowedScoped(String path) {
+        return path.matches("archive_v2/[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+/accounts/[1-9][0-9]{0,23}/tenants/[1-9][0-9]{0,23}/(profiles|resigned_all|employment_events|archive_sync_meta|organization_tree)\\.json");
+    }
     static boolean allowed(String path) {
         if (path == null || path.isEmpty() || path.startsWith("/")
                 || path.indexOf('\\') >= 0 || path.contains("..")) {
@@ -254,6 +270,7 @@ public final class DataMigration {
                 || "resign_tracker/profiles.json".equals(path)) {
             return true;
         }
+        if ("archive_options.json".equals(path) || allowedScoped(path)) return true;
         if (LEGACY_KICKED_PATTERN.matcher(path).matches()) return true;
         if (RECALL_MARKS_PATH_PATTERN.matcher(path).matches()) return true;
         if (ACCOUNT_PATH_PATTERN.matcher(path).matches()) return true;

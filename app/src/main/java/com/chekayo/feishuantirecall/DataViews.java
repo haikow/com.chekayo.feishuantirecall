@@ -128,23 +128,7 @@ final class DataViews {
      * 优先飞书 files/accounts/&lt;uid&gt;/resign_tracker/，再回落模块副本与旧全局路径。
      */
     static File archiveFile(String name) {
-        try {
-            File acc = AccountPaths.resolveArchive(null, PKG, AccountPaths.currentUid, name);
-            if (acc != null && acc.exists()) return acc;
-        } catch (Throwable ignored) {}
-        File f = new File("/data/data/" + PKG + "/files/resign_tracker/" + name);
-        if (f.exists()) return f;
-        f = new File("/data/user/0/" + PKG + "/files/resign_tracker/" + name);
-        if (f.exists()) return f;
-        try {
-            Class<?> c = Class.forName("android.app.ActivityThread");
-            Object app = c.getMethod("currentApplication").invoke(null);
-            if (app instanceof Context) {
-                File m = new File(((Context) app).getFilesDir(), "resign_tracker/" + name);
-                if (m.exists()) return m;
-            }
-        } catch (Throwable ignored) { }
-        return new File("/data/data/" + PKG + "/files/resign_tracker/" + name);
+        return AccountPaths.resolveArchive(Config.appContextForSync(), PKG, null, name);
     }
 
     /** 应用内更新检查(多镜像只读拉 version.json; 不采集、不上传)。silent=true 仅在有新版/公告时弹。 */
@@ -230,43 +214,11 @@ final class DataViews {
      * 终端用户反馈「防撤回不生效」时, 点开→复制→发作者, 一看便知(版本/安装/拦截)。
      */
     static void showDiagLog(final Context ctx) {
-        final String log = Diag.read();
-        String shown = log;
-        int MAX = 12000;
-        if (shown.length() > MAX) shown = "...(仅显示最近部分, 复制可得完整)...\n" + shown.substring(shown.length() - MAX);
-        final TextView tv = new TextView(ctx);
-        tv.setText(shown);
-        tv.setTextSize(11);
-        tv.setTextColor(Ui.titleColor(ctx));
-        tv.setTypeface(android.graphics.Typeface.MONOSPACE);
-        int p = Ui.dp(ctx, 12);
-        tv.setPadding(p, p, p, p);
-        tv.setTextIsSelectable(true);
-        ScrollView sv = new ScrollView(ctx);
-        sv.addView(tv);
-        Ui.showDialog(new AlertDialog.Builder(ctx)
-                .setTitle("诊断日志")
-                .setView(sv)
-                .setPositiveButton("复制到剪贴板", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int w) {
-                        try {
-                            String header = "【FeishuKit 诊断日志】\n";
-                            android.content.ClipboardManager cm =
-                                    (android.content.ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-                            cm.setPrimaryClip(android.content.ClipData.newPlainText("FeishuKit_log", header + log));
-                            Toast.makeText(ctx, "已复制，粘贴到聊天发给作者即可", Toast.LENGTH_LONG).show();
-                        } catch (Throwable t) {
-                            Toast.makeText(ctx, "复制失败: " + t, Toast.LENGTH_LONG).show();
-                        }
-                    }
-                })
-                .setNeutralButton("清空", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int w) {
-                        Diag.clear();
-                        Toast.makeText(ctx, "日志已清空", Toast.LENGTH_SHORT).show();
-                    }
-                })
-                .setNegativeButton("关闭", null));
+        LogViewer.show(ctx, "诊断日志", new LogViewer.Reader() {
+            @Override public String read() { return Diag.read(); }
+        }, new LogViewer.Cleaner() {
+            @Override public void clear() { Diag.clear(); }
+        }, true);
     }
 
     /**
@@ -934,7 +886,8 @@ final class DataViews {
     private static ResignedLoadResult loadResignedInBackground(String previousRevision) throws Exception {
         File rf = archiveFile("resigned_all.json");
         File pf = archiveFile("profiles.json");
-        String nextRevision = archiveRevision(rf) + "|" + archiveRevision(pf);
+        String scopeKey = ArchiveRuntime.key(Config.appContextForSync());
+        String nextRevision = scopeKey + "|" + archiveRevision(rf) + "|" + archiveRevision(pf);
         if (previousRevision != null && previousRevision.equals(nextRevision)) {
             return null;
         }
@@ -947,8 +900,10 @@ final class DataViews {
         while (it.hasNext()) ids.add(it.next());
         Collections.sort(ids, new Comparator<String>() {
             @Override public int compare(String a, String b) {
-                long ua = optLong(resigned.optJSONObject(a), "update_time");
-                long ub = optLong(resigned.optJSONObject(b), "update_time");
+                long ua = optLong(resigned.optJSONObject(a), "resigned_at",
+                        optLong(resigned.optJSONObject(a), "update_time"));
+                long ub = optLong(resigned.optJSONObject(b), "resigned_at",
+                        optLong(resigned.optJSONObject(b), "update_time"));
                 return Long.compare(ub, ua);
             }
         });
@@ -967,10 +922,10 @@ final class DataViews {
                         .append(' ').append(pr.optString("position", ""))
                         .append(' ').append(pr.optString("leader", ""));
             }
-            long rt = normalizeEpochSec(optLong(r, "update_time"));
+            long rt = normalizeEpochSec(optLong(r, "resigned_at", optLong(r, "update_time")));
             StringBuilder sb = new StringBuilder();
             sb.append(name);
-            if (rt > 0) sb.append("   · 记录更新 ").append(fmtDate(rt));
+            if (rt > 0) sb.append("   · 离职时间 ").append(fmtDate(rt));
             if (r != null && r.optBoolean("is_frozen", false)) sb.append(" · 已冻结");
             if (pr != null) {
                 add(sb, "部门", pr.optString("department", ""));
@@ -980,11 +935,12 @@ final class DataViews {
                 add(sb, "手机", pr.optString("phone", ""));
                 add(sb, "上级", pr.optString("leader", ""));
             } else {
-                sb.append("\n  （详情未存档——在职时打开过其资料页才会有）");
+                sb.append("\n  （通讯录资料接口尚未返回详情）");
             }
             rows.add(new ResignedRow(uid, sb.toString(),
                     hay.toString().toLowerCase(Locale.ROOT), pr, r));
         }
+        if (!scopeKey.equals(ArchiveRuntime.key(Config.appContextForSync()))) return null;
         return new ResignedLoadResult(nextRevision, rows);
     }
 
@@ -1023,6 +979,7 @@ final class DataViews {
             final List<ResignedRow> allRows = new ArrayList<ResignedRow>();
             final boolean[] loaded = { false };
             final String[] revision = { null };
+            final String[] visibleScope = { ArchiveRuntime.key(ctx) };
             final AtomicBoolean busy = new AtomicBoolean(false);
 
             final Runnable applyFilter = new Runnable() {
@@ -1054,6 +1011,14 @@ final class DataViews {
             final Runnable triggerLoad = new Runnable() {
                 @Override public void run() {
                     if (!dialog.isShowing()) return;
+                    String activeScope = ArchiveRuntime.key(ctx);
+                    if (!activeScope.equals(visibleScope[0])) {
+                        visibleScope[0] = activeScope; revision[0] = null; loaded[0] = false;
+                        allRows.clear(); adapter.setItems(Collections.<ResignedRow>emptyList());
+                        listView.setVisibility(View.GONE); status.setVisibility(View.VISIBLE);
+                        status.setText("账号或企业已切换，正在读取当前档案…");
+                    }
+                    final String requestedScope = activeScope;
                     if (!busy.compareAndSet(false, true)) return;
                     final String prevRev = revision[0];
                     IO.execute(new Runnable() {
@@ -1064,11 +1029,12 @@ final class DataViews {
                                     MAIN.post(new Runnable() {
                                         @Override public void run() {
                                             if (!dialog.isShowing()) return;
+                                            if (!requestedScope.equals(ArchiveRuntime.key(ctx))) return;
                                             revision[0] = res.revision;
                                             allRows.clear();
                                             allRows.addAll(res.rows);
                                             loaded[0] = true;
-                                            dialog.setTitle("离职名单（" + allRows.size() + " 人）");
+                                            dialog.setTitle("离职名单（" + allRows.size() + " 人）· " + AccountPaths.label(ctx));
                                             applyFilter.run();
                                         }
                                     });
@@ -1100,6 +1066,7 @@ final class DataViews {
 
             listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
                 @Override public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
+                    if (!visibleScope[0].equals(ArchiveRuntime.key(ctx))) { triggerLoad.run(); return; }
                     ResignedRow item = adapter.getItem(position);
                     if (item != null) {
                         showProfileDetail(ctx, item.uid, item.profile, item.resignedEntry);
@@ -1149,6 +1116,11 @@ final class DataViews {
         try { return Long.parseLong(o.optString(k, "0")); } catch (Throwable t) { return o.optLong(k, 0); }
     }
 
+    static long optLong(JSONObject o, String k, long fallback) {
+        long value = optLong(o, k);
+        return value > 0 ? value : fallback;
+    }
+
     private static long normalizeEpochSec(long t) {
         return t > 100000000000L ? t / 1000L : t;
     }
@@ -1164,6 +1136,7 @@ final class DataViews {
     /** 同事详情弹窗：展示所有已归档字段 + 复制全部；飞书进程内额外提供「打开飞书资料页」。 */
     static void showProfileDetail(final Context ctx, final String uid,
                                   JSONObject pr, JSONObject resignedEntry) {
+        final String detailScope = ArchiveRuntime.key(ctx);
         String name = "";
         if (pr != null) name = pr.optString("name", "");
         if (isEmpty(name) && resignedEntry != null) name = resignedEntry.optString("name", "");
@@ -1173,7 +1146,7 @@ final class DataViews {
         if (pr != null) enName = pr.optString("en_us_name", "");
         if (isEmpty(enName) && resignedEntry != null) enName = resignedEntry.optString("en_us_name", "");
 
-        boolean isResigned = resignedEntry != null || (pr != null && pr.optBoolean("is_resigned", false));
+        boolean isResigned = pr != null && pr.has("is_resigned") ? pr.optBoolean("is_resigned", false) : resignedEntry != null;
         boolean isFrozen = (resignedEntry != null && resignedEntry.optBoolean("is_frozen", false))
                 || (pr != null && pr.optBoolean("is_frozen", false));
         String status;
@@ -1189,6 +1162,10 @@ final class DataViews {
         sb.append("姓名：").append(name);
         if (!isEmpty(enName) && !enName.equals(name)) sb.append(" (").append(enName).append(")");
         sb.append("\n状态：").append(status);
+        if (pr != null && pr.optLong("legacy_imported_at") > 0) {
+            sb.append("\n资料来源：旧版档案迁入");
+            sb.append(pr.optLong("basic_verified_at") > 0 ? "（基础信息已接口核验）" : "（保留历史记录，基础状态尚未重新核验）");
+        }
 
         if (pr != null) {
             appendDetailField(sb, "公司", pr.optString("company", ""));
@@ -1203,11 +1180,11 @@ final class DataViews {
         appendDetailField(sb, "UID", uid);
 
         long ut = 0;
-        if (resignedEntry != null) ut = optLong(resignedEntry, "update_time");
-        if (ut <= 0 && pr != null) ut = optLong(pr, "update_time");
+        if (resignedEntry != null) ut = optLong(resignedEntry, "resigned_at", optLong(resignedEntry, "update_time"));
+        if (ut <= 0 && pr != null) ut = optLong(pr, "resigned_at", optLong(pr, "update_time"));
         ut = normalizeEpochSec(ut);
-        if (ut > 0) sb.append("\n记录更新：").append(fmtDate(ut));
-        if (pr == null) sb.append("\n\n（详细资料未存档——在职时打开过其资料页才会有）");
+        if (isResigned && ut > 0) sb.append("\n离职时间：").append(fmtDate(ut));
+        if (pr == null) sb.append("\n\n（通讯录资料接口尚未返回详情）");
 
         final String detailText = sb.toString();
         TextView tv = new TextView(ctx);
@@ -1227,6 +1204,7 @@ final class DataViews {
                 .setPositiveButton("复制全部", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
                         try {
+                            if (!detailScope.equals(ArchiveRuntime.key(ctx))) return;
                             android.content.ClipboardManager cm = (android.content.ClipboardManager)
                                     ctx.getSystemService(Context.CLIPBOARD_SERVICE);
                             cm.setPrimaryClip(android.content.ClipData.newPlainText("FeishuKit_profile", detailText));
@@ -1240,11 +1218,22 @@ final class DataViews {
         if (!Config.MODULE_PKG.equals(ctx.getPackageName()) && !isEmpty(uid)) {
             builder.setNeutralButton("打开飞书资料页", new DialogInterface.OnClickListener() {
                 @Override public void onClick(DialogInterface d, int w) {
-                    openChat(ctx, uid);
+                    if (detailScope.equals(ArchiveRuntime.key(ctx))) openChat(ctx, uid);
                 }
             });
         }
-        Ui.showDialog(builder);
+        final AlertDialog detailDialog = Ui.showDialog(builder);
+        final Runnable scopeWatch = new Runnable() {
+            public void run() {
+                if (!detailDialog.isShowing()) return;
+                if (!detailScope.equals(ArchiveRuntime.key(ctx))) { detailDialog.dismiss(); return; }
+                MAIN.postDelayed(this, 500);
+            }
+        };
+        detailDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            public void onDismiss(DialogInterface ignored) { MAIN.removeCallbacks(scopeWatch); }
+        });
+        MAIN.post(scopeWatch);
     }
 
     private static void appendDetailField(StringBuilder sb, String label, String value) {
@@ -1412,6 +1401,8 @@ final class DataViews {
     }
 
     private static final class ProfilesLoadResult {
+        String scopeKey;
+        int rosterCount = -1;
         final List<ProfileRow> rows;
         final int nEmp, nRes, nExt, nBot;
         ProfilesLoadResult(List<ProfileRow> rows, int nEmp, int nRes, int nExt, int nBot) {
@@ -1424,6 +1415,7 @@ final class DataViews {
     }
 
     private static ProfilesLoadResult loadProfilesInBackground() throws Exception {
+        String scopeKey = ArchiveRuntime.key(Config.appContextForSync());
         File pf = archiveFile("profiles.json");
         final JSONObject profiles = pf.exists() ? new JSONObject(Config.read(pf)) : new JSONObject();
         // 自动自愈清洗历史脏键（如旧版并发写盘拼串导致的超长 hex 伪 UID）
@@ -1490,8 +1482,8 @@ final class DataViews {
                 add(sb, "职务", pr.optString("position", ""));
                 add(sb, "邮箱", pr.optString("email", ""));
                 add(sb, "工号", pr.optString("employee_id", ""));
-                long ut = normalizeEpochSec(optLong(pr, "update_time"));
-                if (ut > 0) sb.append("\n  记录更新 ").append(fmtDate(ut));
+                long ut = normalizeEpochSec(optLong(pr, "resigned_at", optLong(pr, "update_time")));
+                if (ut > 0) sb.append("\n  离职时间 ").append(fmtDate(ut));
             } else {
                 if (company.length() > 0) add(sb, "公司", company);
                 add(sb, "部门", pr.optString("department", ""));
@@ -1505,7 +1497,13 @@ final class DataViews {
             rows.add(new ProfileRow(uid, kind, sb.toString(),
                     hay.toString().toLowerCase(Locale.ROOT), pr));
         }
-        return new ProfilesLoadResult(rows, nEmp, nRes, nExt, nBot);
+        ProfilesLoadResult result = new ProfilesLoadResult(rows, nEmp, nRes, nExt, nBot);
+        result.scopeKey = scopeKey;
+        try {
+            File tree = new File(pf.getParentFile(), "organization_tree.json");
+            if (tree.isFile()) result.rosterCount = new JSONObject(Config.read(tree)).optInt("member_count", -1);
+        } catch (Exception ignored) { }
+        return result;
     }
 
     /** 全员档案：顶部页签 + 异步加载 + ListView 复用 + 防抖搜索。 */
@@ -1547,7 +1545,7 @@ final class DataViews {
             topBar.addView(next);
             root.addView(topBar, new LinearLayout.LayoutParams(-1, -2));
 
-            TextView hint = new TextView(ctx);
+            final TextView hint = new TextView(ctx);
             hint.setText(AccountPaths.label(ctx)
                     + "\n归类：优先按飞书真实成员类型区分同事与机器人；离职/外部单独页签。\n"
                     + "档案与消息按飞书账号隔离，切换账号后各看各的。\n"
@@ -1576,6 +1574,7 @@ final class DataViews {
             final AlertDialog dialog = Ui.showDialog(new AlertDialog.Builder(ctx)
                     .setTitle("全员档案")
                     .setView(root)
+                    .setNeutralButton("刷新当前组织", null)
                     .setPositiveButton("关闭", null));
 
             final Runnable applyFilter = new Runnable() {
@@ -1660,8 +1659,10 @@ final class DataViews {
                 }
             });
 
+            final String[] visibleScope = { ArchiveRuntime.key(ctx) };
             listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
                 @Override public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
+                    if (!visibleScope[0].equals(ArchiveRuntime.key(ctx))) return;
                     ProfileRow item = adapter.getItem(position);
                     if (item != null) {
                         showProfileDetail(ctx, item.uid, item.profile, null);
@@ -1669,44 +1670,57 @@ final class DataViews {
                 }
             });
 
-            dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-                @Override public void onDismiss(DialogInterface d) {
-                    MAIN.removeCallbacks(applyFilter);
-                }
-            });
-
-            refreshTabUi(ctx, tabViews, 0, hs);
-
-            IO.execute(new Runnable() {
+            final AtomicBoolean loadBusy = new AtomicBoolean(false);
+            final Runnable load = new Runnable() {
                 @Override public void run() {
-                    try {
-                        final ProfilesLoadResult res = loadProfilesInBackground();
-                        MAIN.post(new Runnable() {
-                            @Override public void run() {
-                                if (!dialog.isShowing()) return;
-                                allRows.clear();
-                                allRows.addAll(res.rows);
-                                loaded[0] = true;
-                                dialog.setTitle("全员档案（" + allRows.size() + "）");
-                                tabViews[0].setText("同事 " + res.nEmp);
-                                tabViews[1].setText("离职 " + res.nRes);
-                                tabViews[2].setText("外部 " + res.nExt);
-                                tabViews[3].setText("机器人 " + res.nBot);
-                                tabViews[4].setText("全部");
-                                applyFilter.run();
-                            }
-                        });
-                    } catch (Throwable t) {
-                        android.util.Log.w("FeishuKit", "showAllProfiles load err " + t);
-                        MAIN.post(new Runnable() {
-                            @Override public void run() {
-                                if (!dialog.isShowing()) return;
-                                status.setText("读取失败，请重试");
-                            }
-                        });
+                    if (!dialog.isShowing()) return;
+                    String active = ArchiveRuntime.key(ctx);
+                    if (!active.equals(visibleScope[0])) {
+                        visibleScope[0] = active; loaded[0] = false; allRows.clear();
+                        adapter.setItems(Collections.<ProfileRow>emptyList());
+                        listView.setVisibility(View.GONE); status.setVisibility(View.VISIBLE);
+                        status.setText("账号或企业已切换，正在读取当前档案…");
+                        hint.setText(AccountPaths.label(ctx) + "\n新范围没有数据时显示空档案，点击刷新当前组织。");
                     }
+                    if (!loadBusy.compareAndSet(false, true)) return;
+                    IO.execute(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                final ProfilesLoadResult res = loadProfilesInBackground();
+                                MAIN.post(new Runnable() {
+                                    @Override public void run() {
+                                        if (!dialog.isShowing() || !res.scopeKey.equals(ArchiveRuntime.key(ctx))) return;
+                                        allRows.clear(); allRows.addAll(res.rows); loaded[0] = true;
+                                        dialog.setTitle("全员档案（" + allRows.size() + "）");
+                                        hint.setText(AccountPaths.label(ctx) + (res.rosterCount >= 0
+                                                ? "\n当前组织 " + res.rosterCount + " 人；累计档案 " + allRows.size() + " 人（含历史离职）。"
+                                                : "\n当前账号、企业独立保存，点击成员查看详情。"));
+                                        tabViews[0].setText("同事 " + res.nEmp); tabViews[1].setText("离职 " + res.nRes);
+                                        tabViews[2].setText("外部 " + res.nExt); tabViews[3].setText("机器人 " + res.nBot);
+                                        applyFilter.run();
+                                    }
+                                });
+                            } catch (Throwable ignored) {
+                                MAIN.post(new Runnable() { public void run() {
+                                    if (dialog.isShowing()) { allRows.clear(); adapter.setItems(Collections.<ProfileRow>emptyList());
+                                        status.setText("当前范围读取失败，请刷新重试"); status.setVisibility(View.VISIBLE); }
+                                } });
+                            } finally { loadBusy.set(false); }
+                        }
+                    });
                 }
+            };
+            final Runnable poll = new Runnable() {
+                public void run() { if (dialog.isShowing()) { load.run(); MAIN.postDelayed(this, 2000); } }
+            };
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
+                public void onClick(View view) { ArchiveSync.requestRefresh(ctx); load.run(); }
             });
+            dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+                public void onDismiss(DialogInterface ignored) { MAIN.removeCallbacks(poll); MAIN.removeCallbacks(applyFilter); }
+            });
+            refreshTabUi(ctx, tabViews, 0, hs);
+            ArchiveSync.requestPull(ctx); load.run(); MAIN.postDelayed(poll, 2000);
         } catch (Throwable t) {
             android.util.Log.w("FeishuKit", "showAllProfiles err " + t);
         }
@@ -1739,6 +1753,7 @@ final class DataViews {
             @Override public void run() {
                 if (!row.isAttachedToWindow()) return;
                 if (busy.compareAndSet(false, true)) {
+                    final String requestedScope = ArchiveRuntime.key(ctx);
                     final String prevRev = revision[0];
                     IO.execute(new Runnable() {
                         @Override public void run() {
@@ -1750,7 +1765,7 @@ final class DataViews {
                                     revision[0] = next;
                                     MAIN.post(new Runnable() {
                                         @Override public void run() {
-                                            if (row.isAttachedToWindow()) {
+                                            if (row.isAttachedToWindow() && requestedScope.equals(ArchiveRuntime.key(ctx))) {
                                                 subtitle.setText(count >= 0 ? count + " 人" : "读取失败，请刷新重试");
                                             }
                                         }

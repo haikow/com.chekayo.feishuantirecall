@@ -74,6 +74,7 @@ public class LauncherActivity extends Activity {
             registerReceiver(configReceiver, configFilter);
         }
         Config.loadAndAnnounce();
+        DepartureBanner.install(getApplication());
 
         host = new FrameLayout(this);
         host.setBackgroundColor(Ui.bg(this));
@@ -147,7 +148,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void refreshPage() {
-        // 从无障碍设置或配置同步返回后刷新界面，保持当前页签
+        // 从系统设置或配置同步返回后刷新界面，保持当前页签
         if (host == null) return;
         try {
             Config.load();

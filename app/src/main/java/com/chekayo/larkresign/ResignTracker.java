@@ -11,7 +11,6 @@ import org.json.JSONObject;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.IXposedHookZygoteInit;
-import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
@@ -21,13 +20,9 @@ import com.chekayo.feishuantirecall.AntiRecall;
 import com.chekayo.feishuantirecall.ProfileBulk;
 
 /**
- * 飞书离职统计 (com.ss.android.lark)
- *
- * A(追溯+持续): 进程内 hook libsqlcipher.sqlite3_key_v2 抓 contact.db 句柄, 定时查询
- *   chatters WHERE is_resigned=1, 增量并入【只增长】的持久记录 —— 即便飞书日后清掉某离职行,
- *   我们也已存档 (这就覆盖了 B 向前捕获的核心价值)。
- * 输出: /data/data/com.ss.android.lark/files/resign_tracker/resigned_all.json (累计, 按 uid 去重)
- *        + resigned_latest.json (最近一次快照原样)
+ * 组织档案通过登录进程的 SDK 读取，目录按来源应用、账号与企业隔离。
+ * 范围观察器先通知独立 App 切换当前范围，再允许当前会话提交文件。
+ * 旧 native 档案方法仅保留 ABI 声明，不再启动无法确认企业归属的数据库采集循环。
  */
 public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
@@ -51,6 +46,7 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
             refreshGeneration++;
             REFRESH.notifyAll();
         }
+        OrganizationApiCollector.requestRefresh(true);
         XposedBridge.log(TAG + ": 请求刷新 " + reason);
     }
 
@@ -61,26 +57,13 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
         }
     }
 
-    private static void installRefreshHooks() {
-        XposedHelpers.findAndHookMethod(android.app.Instrumentation.class, "callActivityOnResume",
-                android.app.Activity.class, new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam p) {
-                android.app.Activity activity = (android.app.Activity) p.args[0];
-                String name = activity.getClass().getName().toLowerCase(java.util.Locale.ROOT);
-                if (name.contains("contact") || name.contains("department")
-                        || name.contains("organization") || name.contains("structure"))
-                    requestRefresh("进入通讯录 " + activity.getClass().getSimpleName());
-            }
-        });
-    }
-
     public static native boolean nativeInit();
     public static native int nativeArmDump(String path);   // 请求一次 dump(下次 contact.db prepare 时就地完成)
     public static native int nativePoll();                 // -999 pending, >=0 行数, -1 句柄未就绪, 其它负=错误
     public static native int nativeArmProfiles(String path);// 请求一次 V3 富资料批量 dump -> JSONL
     public static native int nativeProfileResult();         // -999 pending, >=0 行数, -1 句柄未就绪
 
-    // 全量花名册(不限 is_resigned): 配合组织架构巡游, 把全员落 JSONL, 补齐无 profile 的同事姓名。
+    // 全量花名册(不限 is_resigned): 从本地通讯录缓存补充 API 采集不到的成员。
     public static native int nativeArmRoster(String path);  // 请求一次全量花名册 dump -> JSONL
     public static native int nativeRosterResult();          // -999 pending, >=0 行数, -1 句柄未就绪
 
@@ -95,7 +78,6 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
         if (!PKG.equals(currentProcessName())) return;
 
         if (STARTED) return; STARTED = true;
-        try { installRefreshHooks(); } catch (Throwable t) { XposedBridge.log(TAG + ": refresh hook err " + t); }
         // 起后台线程: 先等 Application context 就绪, 再抽 so + 装 hook + 周期 dump
         Thread boot = new Thread(new Runnable() {
             @Override public void run() {
@@ -106,7 +88,8 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
                     sleep(150);
                 }
                 if (ctx == null) { XposedBridge.log(TAG + ": 拿不到 app context, 放弃"); return; }
-                try { start(ctx); } catch (Throwable t) { XposedBridge.log(TAG + ": start err " + t); }
+                try { start(ctx, lpparam.classLoader); }
+                catch (Throwable t) { XposedBridge.log(TAG + ": start err " + t); }
             }
         }, "lark-resign-boot");
         boot.setDaemon(true);
@@ -121,135 +104,15 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
         } catch (Throwable t) { return null; }
     }
 
-    static void start(final Context ctx) throws Exception {
-        // 配置按当前目标包走(国内/国际版自适应; 与 AntiRecall 同主进程, 幂等)
-        try { Config.setFilesDir(ctx.getFilesDir()); } catch (Throwable t) { XposedBridge.log(TAG + ": setFilesDir err " + t); }
-        // 探测当前登录账号：档案/离职数据按账号隔离，避免多账号混写
-        try {
-            com.chekayo.feishuantirecall.AccountPaths.bind(ctx, PKG);
-        } catch (Throwable t) { XposedBridge.log(TAG + ": AccountPaths.bind err " + t); }
-
-        // 复用 AntiRecall 统一加载的合并版 libantirecall.so（含离职统计 JNI）
-        boolean loaded = false;
-        for (int i = 0; i < 60; i++) {
-            if (AntiRecall.ensureNativeLoaded()) { loaded = true; break; }
-            sleep(250);
-        }
-        if (!loaded) {
-            XposedBridge.log(TAG + ": AntiRecall.ensureNativeLoaded failed, abort");
-            return;
-        }
-        XposedBridge.log(TAG + ": shared native loaded uid="
-                + com.chekayo.feishuantirecall.AccountPaths.currentUid);
-
-        final Context appCtx = ctx;
-        Thread t = new Thread(new Runnable() {
-            @Override public void run() {
-                for (int i = 0; i < 600; i++) {
-                    try { if (nativeInit()) break; } catch (Throwable e) { XposedBridge.log(TAG + ": nativeInit err " + e); return; }
-                    sleep(150);
-                }
-                XposedBridge.log(TAG + ": nativeInit done, 等待 contact.db 句柄...");
-                long[] delays = {8000, 15000, 30000, 60000};
-                int idx = 0;
-                int profTick = 0;
-                int rosterTick = 0;
-                long processedGeneration = -1;
-                while (true) {
-                    final long generation = refreshGeneration;
-                    boolean requested = generation != processedGeneration;
-                    processedGeneration = generation;
-                    try {
-                        Config.load();
-                        if (!Config.resign) { waitForRefresh(30000, generation); continue; }
-
-                        // 1) 探测当前登录账号 → 输出目录 files/accounts/<uid>/resign_tracker
-                        String uid = com.chekayo.feishuantirecall.AccountPaths.detectUid(appCtx);
-                        if (uid != null && !uid.isEmpty()) {
-                            com.chekayo.feishuantirecall.AccountPaths.currentUid = uid;
-                        }
-                        File outDir = com.chekayo.feishuantirecall.AccountPaths.resignDir(appCtx, PKG,
-                                com.chekayo.feishuantirecall.AccountPaths.currentUid);
-                        if (outDir != null && !outDir.isDirectory()) outDir.mkdirs();
-                        // 切号后新账号目录首次使用时也迁移一次旧全局数据(幂等, 有 marker)
-                        try { com.chekayo.feishuantirecall.AccountPaths.migrateLegacy(outDir.getParentFile()); }
-                        catch (Throwable me) { XposedBridge.log(TAG + ": migrateLegacy err " + me); }
-
-                        File accAll = new File(outDir, "resigned_all.json");
-                        File accSnap = new File(outDir, "resigned_latest.json");
-                        File accProfJl = new File(outDir, "v3_bulk.jsonl");
-                        File accProf = new File(outDir, "profiles.json");
-                        File accRosterJl = new File(outDir, "roster.jsonl");
-
-                        boolean dumpProfiles = requested || profTick++ % 3 == 0;
-                        boolean dumpRoster = requested || rosterTick++ % 5 == 0;
-                        if (dumpProfiles) nativeArmProfiles(accProfJl.getAbsolutePath());
-                        if (dumpRoster) nativeArmRoster(accRosterJl.getAbsolutePath());
-                        // 2) 离职快照
-                        nativeArmDump(accSnap.getAbsolutePath());
-                        int rc = -999;
-                        for (int k = 0; k < 60 && refreshGeneration == generation; k++) {
-                            rc = nativePoll();
-                            if (rc >= 0) break;
-                            sleep(500);
-                        }
-                        if (rc >= 0) {
-                            int merged = mergeInto(accAll, accSnap);
-                            XposedBridge.log(TAG + ": 离职快照=" + rc + " 累计=" + merged
-                                    + " uid=" + uid + " -> " + accAll.getAbsolutePath());
-                            if (merged >= 0) {
-                                try { com.chekayo.feishuantirecall.ArchiveSync.pushAll(); } catch (Throwable ignored) {}
-                            }
-                        }
-
-                        // 3) V3 富资料 → 当前账号 profiles.json
-                        if (dumpProfiles) {
-                            try {
-                                int prc = -999;
-                                for (int k = 0; k < 60 && refreshGeneration == generation; k++) { prc = nativeProfileResult(); if (prc >= 0) break; sleep(500); }
-                                if (prc >= 0) {
-                                    int n = ProfileBulk.merge(accProfJl, accProf);
-                                    XposedBridge.log(TAG + ": V3富资料 dump=" + prc + " 并入=" + n + " -> " + accProf.getAbsolutePath());
-                                    try { com.chekayo.feishuantirecall.ArchiveSync.pushProfiles(); } catch (Throwable ignored) {}
-                                    accProfJl.delete();
-                                }
-                            } catch (Throwable pe) { XposedBridge.log(TAG + ": profile dump err " + pe); }
-                        }
-
-                        // 4) 全量花名册 → 当前账号 profiles.json
-                        if (dumpRoster) {
-                            try {
-                                int rrc = -999;
-                                for (int k = 0; k < 60 && refreshGeneration == generation; k++) { rrc = nativeRosterResult(); if (rrc >= 0) break; sleep(500); }
-                                if (rrc >= 0) {
-                                    int n = ProfileBulk.mergeRoster(accRosterJl, accProf);
-                                    XposedBridge.log(TAG + ": 全量花名册 dump=" + rrc + " 并入=" + n
-                                            + " uid=" + uid + " -> " + accProf.getAbsolutePath());
-                                    try { com.chekayo.feishuantirecall.ArchiveSync.pushProfiles(); } catch (Throwable ignored) {}
-                                    accRosterJl.delete();
-                                }
-                            } catch (Throwable re) { XposedBridge.log(TAG + ": roster dump err " + re); }
-                        }
-                    } catch (Throwable e) { XposedBridge.log(TAG + ": dump err " + e); }
-                    waitForRefresh(requested ? 1500 : delays[Math.min(idx++, delays.length - 1)], generation);
-                }
-            }
-        }, "lark-resign-tracker");
-        t.setDaemon(true);
-        t.start();
-        // 启动稍后推一次已有档案/离职名单副本到模块进程（等 Application/Context 就绪）
-        Thread pushOnce = new Thread(new Runnable() {
-            @Override public void run() {
-                try { Thread.sleep(3000); } catch (InterruptedException ignored) {}
-                try { com.chekayo.feishuantirecall.ArchiveSync.pushAll(); }
-                catch (Throwable t) { XposedBridge.log(TAG + ": startup archive push err " + t); }
-            }
-        }, "lark-archive-push");
-        pushOnce.setDaemon(true);
-        pushOnce.start();
+    static void start(final Context ctx, final ClassLoader hostLoader) throws Exception {
+        Config.setFilesDir(ctx.getFilesDir());
+        com.chekayo.feishuantirecall.ArchiveRuntime.install(ctx, hostLoader);
+        OrganizationApiCollector.install(ctx, hostLoader);
+        XposedBridge.log(TAG + ": 组织 API 调度已安装，档案使用 SDK 账号与企业范围");
+        // 旧 native 采集持有数据库句柄，无法证明其所属当前企业；不再写入新隔离档案。
+        // 消息防撤回的 native 初始化仍由 AntiRecall 独立负责。
     }
 
-    /** 把本次快照 union 进累计文件 (按 id 去重; 新 id 记 first_seen; 每次刷新 name/last_seen)。返回累计人数。 */
     static int mergeInto(File allFile, File snapFile) {
         synchronized (Config.PROFILES_LOCK) {
             try {
@@ -265,7 +128,11 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
                     e.put("id", id);
                     e.put("name", r.optString("name"));
                     e.put("en_us_name", r.optString("en_us_name"));
-                    e.put("update_time", r.optString("update_time"));
+                    String updateTime = r.optString("update_time", "");
+                    if (isNumericTimestamp(updateTime)) {
+                        e.put("update_time", updateTime);
+                        e.put("resigned_at", updateTime);
+                    }
                     e.put("is_frozen", r.optString("is_frozen"));
                     e.put("last_seen", now);
                     all.put(id, e);
@@ -284,6 +151,11 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
         byte[] b = new byte[(int) f.length()];
         int off = 0, r; while (off < b.length && (r = is.read(b, off, b.length - off)) > 0) off += r;
         is.close(); return new String(b, 0, off, "UTF-8");
+    }
+    private static boolean isNumericTimestamp(String value) {
+        if (value == null || value.isEmpty()) return false;
+        for (int i = 0; i < value.length(); i++) if (value.charAt(i) < '0' || value.charAt(i) > '9') return false;
+        return true;
     }
     static void writeText(File f, String s) throws Exception {
         File tmp = new File(f.getParentFile(), f.getName() + ".tmp");

@@ -1,11 +1,11 @@
 {
-  "versionCode": 38,
-  "versionName": "1.8.16",
-  "changelog": "· 修复 1.8.15 更新后版本信息仍显示 1.8.14、重复提示更新的问题\n· v1.8.14 内容全量保留：系统性架构优化（单库合并/IPC加固/档案脏数据根治与自动清洗/真人机器人判定/ANR治理/浅色对比度）\n· 签名自校验改为非阻断提示（自编译用户友好）\n· 本版为 v1.8.14 的重新发布（原发布页资产混杂，已整理；两线功能对齐）\n· 修复同事档案与离职名单更新不同步：花名册状态合并后同步累计名单，并保留已有档案详情\n· 修复多账号档案副本写错目录及桌面副本过期；回到前台自动重试拉取并刷新人数\n· 优化离职名单刷新与累计记录合并，避免读取到旧账号副本\n· 优化会话滑动标为已读的请求与未读消息分页处理\n· 优化时间常驻锚点扫描，按宿主结构重新发现映射",
+  "versionCode": 39,
+  "versionName": "1.8.17",
+  "changelog": "· 日志格式化：优化中文日志显示，合并重复记录，完善分类筛选、固定高度阅读区和滚动条。\n· 成员档案更新模式：通过宿主 SDK 主动更新，补全部门与负责人采集；支持手动、定时刷新，完善账号企业隔离及旧档案迁移去重。\n· 高版本时间常驻适配：兼容飞书 8.9.5 的新版消息渲染链路，修复时间常驻及点击切换“当前格式 ↔ 完整年月日时分秒”。\n· 撤回描边适配：优化高版本飞书的撤回消息描边显示，保留原消息正文及会话列表原文摘要。",
   "channel": "https://t.me/fucklark",
   "downloads": [
-    "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/38-1.8.16",
+    "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/39-1.8.17",
     "https://t.me/fucklark"
   ],
-  "download": "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/38-1.8.16"
+  "download": "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/39-1.8.17"
 }

@@ -2,9 +2,7 @@ package com.chekayo.feishuantirecall;
 
 import android.app.AlertDialog;
 import android.content.Context;
-import android.content.Intent;
 import android.graphics.Color;
-import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -54,7 +52,7 @@ final class SettingsPanel {
     static View buildStandalonePage(Context ctx, int initialTab, TabChangedListener listener) {
         try { Config.setFilesDir(ctx.getFilesDir()); } catch (Throwable ignored) { }
         // 桌面进程探测不到飞书账号时保持 unknown，读档案会回落旧路径/模块副本
-        try { if (AccountPaths.currentUid == null || AccountPaths.currentUid.isEmpty()) AccountPaths.bind(ctx, null); } catch (Throwable ignored) { }
+        try { AccountPaths.bind(ctx, null); } catch (Throwable ignored) { }
         Config.loadAndAnnounce();
         return buildRoot(ctx, /*standalone=*/true, /*tampered=*/false, initialTab, listener);
     }
@@ -260,7 +258,7 @@ final class SettingsPanel {
             @Override public void on(boolean b) { Config.set("blockrelatedknowledge", b); }
         }));
         c1.addView(Ui.dividerRow(ctx));
-        c1.addView(Ui.switchRow(ctx, "消息时间常驻", "始终显示每条消息下方的发送时间，按手机时区显示",
+        c1.addView(Ui.switchRow(ctx, "消息时间常驻", "始终显示发送时间，点击可切换当前格式与完整日期时间",
                 Config.messageTimeAlways, new Ui.OnToggle() {
             @Override public void on(boolean b) { Config.set("messageTimeAlways", b); }
         }));
@@ -327,54 +325,24 @@ final class SettingsPanel {
         // ── 同事 / 组织 ──
         box.addView(Ui.section(ctx, "同事与组织"));
         LinearLayout c4 = Ui.card(ctx);
-        c4.addView(Ui.switchRow(ctx, "离职同事统计", "本地快照，累计归档离职名单",
+        c4.addView(Ui.switchRow(ctx, "离职同事统计", "累计归档名单；同步组织成员状态与资料",
                 Config.resign, new Ui.OnToggle() {
             @Override public void on(boolean b) { Config.set("resign", b); }
         }));
         c4.addView(Ui.dividerRow(ctx));
 
-        final boolean walkerOn = walkerBound(ctx);
-        c4.addView(Ui.navRow(ctx, "组织架构自动巡游",
-                walkerOn
-                        ? "已开启 · 点击管理无障碍权限"
-                        : "未开启 · 点击前往系统无障碍开启",
-                walkerOn ? Ui.SUCCESS : Ui.ACCENT, new View.OnClickListener() {
+        c4.addView(Ui.navRow(ctx, "刷新组织与成员档案",
+                "立即通过飞书通讯录接口分页读取；不依赖组织页控件或无障碍点击",
+                Ui.ACCENT, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try {
-                    Intent i = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(i);
+                    ArchiveSync.requestRefresh(ctx);
+                    Toast.makeText(ctx, "已请求刷新组织与成员档案", Toast.LENGTH_SHORT).show();
                 } catch (Throwable t) {
-                    Toast.makeText(ctx, "打开无障碍设置失败: " + t, Toast.LENGTH_LONG).show();
+                    Toast.makeText(ctx, "刷新请求失败: " + t, Toast.LENGTH_LONG).show();
                 }
             }
         }));
-        if (walkerOn) {
-            View stop = Ui.navRow(ctx, "停止正在进行的巡游", "走完当前部门即退出；也可按音量±停止",
-                    Ui.DANGER, new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    sendWalker(ctx, "WALK_STOP", "已请求停止，走完当前部门即退出");
-                }
-            });
-            Ui.indent(stop, ctx);
-            c4.addView(stop);
-            View resume = Ui.navRow(ctx, "继续巡游（从断点续跑）", "解除暂停，再进组织架构页即接着走",
-                    Ui.SUCCESS, new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    sendWalker(ctx, "WALK_RESUME", "已恢复，进入组织架构页即从断点续跑");
-                }
-            });
-            Ui.indent(resume, ctx);
-            c4.addView(resume);
-            View reset = Ui.navRow(ctx, "从头开始巡游（清除断点）", "下次进组织架构页重新走遍全树",
-                    Ui.muteColor(ctx), new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    sendWalker(ctx, "WALK_RESET", "断点已清除，下次从总部重新开始");
-                }
-            });
-            Ui.indent(reset, ctx);
-            c4.addView(reset);
-        }
         box.addView(c4);
 
         // ── 诊断 ──
@@ -479,6 +447,8 @@ final class SettingsPanel {
 
         box.addView(Ui.section(ctx, "同事档案"));
         LinearLayout c2 = Ui.card(ctx);
+        ArchiveSettings.add(ctx, c2);
+        c2.addView(Ui.dividerRow(ctx));
         c2.addView(DataViews.archiveCountRow(ctx, true, new View.OnClickListener() {
             @Override public void onClick(View v) { DataViews.showResignedList(ctx); }
         }));
@@ -573,17 +543,6 @@ final class SettingsPanel {
         // 系统
         box.addView(Ui.section(ctx, "系统"));
         LinearLayout c2 = Ui.card(ctx);
-        c2.addView(Ui.navRow(ctx, "打开无障碍设置", "用于组织架构巡游", Ui.ACCENT,
-                new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                try {
-                    Intent i = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(i);
-                } catch (Throwable ignored) { }
-            }
-        }));
-        c2.addView(Ui.dividerRow(ctx));
         c2.addView(Ui.navRow(ctx, "版本与配置同步", "查看已安装版本、飞书加载版本及同步状态", Ui.ACCENT,
                 new View.OnClickListener() {
             @Override public void onClick(View v) { RuntimeStatus.show(ctx); }
@@ -921,27 +880,6 @@ final class SettingsPanel {
                     }
                 })
                 .setNegativeButton("取消", null));
-    }
-
-    // 组织巡游广播（发给模块进程的 OrgWalkerService）
-    private static void sendWalker(Context ctx, String action, String toast) {
-        try {
-            Intent bi = new Intent("com.chekayo.feishuantirecall." + action);
-            bi.setPackage("com.chekayo.feishuantirecall");
-            ctx.sendBroadcast(bi);
-            Toast.makeText(ctx, toast, Toast.LENGTH_SHORT).show();
-        } catch (Throwable t) {
-            Toast.makeText(ctx, "操作失败: " + t, Toast.LENGTH_LONG).show();
-        }
-    }
-
-    // 组织巡游服务是否已在系统无障碍中开启
-    static boolean walkerBound(Context ctx) {
-        try {
-            String s = Settings.Secure.getString(
-                    ctx.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-            return s != null && s.contains("OrgWalkerService");
-        } catch (Throwable t) { return false; }
     }
 
     /** 飞书进程内读 AntiRecall.TAMPER；桌面进程加载失败时视为未篡改。 */

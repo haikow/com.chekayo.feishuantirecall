@@ -45,6 +45,8 @@ public class ProfileCapture implements IXposedHookLoadPackage {
     static final String ACT = "com.ss.android.lark.profile.func.v3.userprofile.UserProfileActivityV3";
     static volatile File OUT;   // handleLoadPackage 按当前目标包设(/data/data/<应用包名>/files/resign_tracker/)
 
+    private static final java.util.Map<Activity, ArchiveScope> OWNERS = new java.util.WeakHashMap<Activity, ArchiveScope>();
+
     private static final ExecutorService IO_EXEC = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override public Thread newThread(Runnable r) {
             Thread t = new Thread(r, "feishukit-profile-io");
@@ -85,6 +87,7 @@ public class ProfileCapture implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(ACT, lpparam.classLoader, "onCreate", Bundle.class, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     final Activity act = (Activity) param.thisObject;
+                    OWNERS.put(act, ArchiveRuntime.current(act));
                     // section 数据异步加载, 排几次延时抓取(幂等, 只在抓到字段时存)
                     Handler h = new Handler(Looper.getMainLooper());
                     for (long d : new long[]{1500, 3000, 5000, 8000}) {
@@ -106,6 +109,8 @@ public class ProfileCapture implements IXposedHookLoadPackage {
     static void scrape(Activity act) {
         if (!Config.resign) return;
         if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        ArchiveScope pageOwner = OWNERS.get(act);
+        if (pageOwner == null || !ArchiveRuntime.isCurrent(pageOwner)) return;
         Window w = act.getWindow();
         if (w == null) return;
         List<String> texts = new ArrayList<String>();
@@ -159,29 +164,27 @@ public class ProfileCapture implements IXposedHookLoadPackage {
         safePut(rec, "name", name);
 
         final Context appCtx = act.getApplicationContext();
+        final ArchiveScope capturedScope = pageOwner;
+        if (capturedScope == null || !ArchiveRuntime.isCurrent(capturedScope)) return;
         final JSONObject capturedRec = rec;
         final String finalUid = uid;
         final String finalName = name;
         IO_EXEC.execute(new Runnable() {
             @Override public void run() {
-                persistCaptured(appCtx, keyId, finalUid, finalName, capturedRec);
+                persistCaptured(appCtx, keyId, finalUid, finalName, capturedRec, capturedScope);
             }
         });
     }
 
-    private static void persistCaptured(Context appCtx, String keyId, String uid, String name, JSONObject rec) {
+    private static void persistCaptured(Context appCtx, String keyId, String uid, String name, JSONObject rec, ArchiveScope capturedScope) {
         try {
-            // 每次落盘前重绑账号目录（切号后写入正确账号）
-            try {
-                AccountPaths.bind(appCtx, PKG);
-                OUT = AccountPaths.accountFile(appCtx, PKG, AccountPaths.currentUid, "resign_tracker/profiles.json");
-            } catch (Throwable ignored) {}
-            File outFile = OUT;
-            if (outFile == null) return;
+            if (!ArchiveRuntime.isCurrent(capturedScope)) return;
+            File outFile = new File(capturedScope.directory(appCtx.getFilesDir()), "profiles.json");
 
             int total;
             JSONObject merged = rec;
             synchronized (Config.PROFILES_LOCK) {   // 与 ProfileBulk 批量写互斥
+                if (!ArchiveRuntime.isCurrent(capturedScope)) return;
                 JSONObject all = (outFile.exists() && outFile.length() > 0)
                         ? new JSONObject(read(outFile)) : new JSONObject();
                 JSONObject prev = all.optJSONObject(keyId);
@@ -198,10 +201,7 @@ public class ProfileCapture implements IXposedHookLoadPackage {
                 total = all.length();
             }
             ArchiveSync.pushProfiles();
-            XposedBridge.log("[fucklark] 归档资料 " + name + " uid=" + uid
-                    + " 部门=" + merged.optString("department") + " 邮箱=" + merged.optString("email")
-                    + " 职务=" + merged.optString("position") + " 上级=" + merged.optString("leader")
-                    + " 累计=" + total);
+            XposedBridge.log("[fucklark] 当前隔离范围的单人资料已归档");
         } catch (Throwable t) {
             XposedBridge.log("[fucklark] 归档失败 " + t);
         }

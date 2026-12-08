@@ -161,32 +161,16 @@ final class BlockLog {
         return out.toString();
     }
     static void show(final Context ctx) {
-        final TextView text = new TextView(ctx);
-        text.setText("正在读取屏蔽日志…"); text.setTextColor(Ui.titleColor(ctx));
-        text.setTextSize(13); text.setTextIsSelectable(true);
-        int padding = Ui.dp(ctx, 16); text.setPadding(padding, padding, padding, padding);
-        ScrollView scroll = new ScrollView(ctx); scroll.addView(text);
-        AlertDialog dialog = new AlertDialog.Builder(ctx).setTitle("屏蔽日志 · 最近 200 条").setView(scroll)
-                .setPositiveButton("关闭", null).show();
-        Ui.styleDialog(dialog);
-        IO.execute(new Runnable() {
-            @Override public void run() {
-                String result;
+        LogViewer.show(ctx, "屏蔽日志 · 最近 200 条", new LogViewer.Reader() {
+            @Override public String read() {
                 try {
-                    // 当前进程内直接读文件；MIUI 禁止跨应用唤醒时仍可读飞书的本地记录。
-                    if (Config.MODULE_PKG.equals(ctx.getPackageName())) result = readLocal(ctx);
-                    else {
-                        Bundle b = ctx.getContentResolver().call(ConfigProvider.URI, "blockLogGet", null, null);
-                        String remote = b == null ? null : b.getString("text");
-                        result = remote != null ? remote : localFallback(ctx);
-                    }
-                } catch (Throwable t) {
-                    result = localFallback(ctx);
-                }
-                final String display = result;
-                text.post(new Runnable() { @Override public void run() { text.setText(display); } });
+                    if (Config.MODULE_PKG.equals(ctx.getPackageName())) return readLocal(ctx);
+                    Bundle result = ctx.getContentResolver().call(ConfigProvider.URI, "blockLogGet", null, null);
+                    String remote = result == null ? null : result.getString("text");
+                    return remote != null ? remote : localFallback(ctx);
+                } catch (Throwable ignored) { return localFallback(ctx); }
             }
-        });
+        }, null, false);
     }
     static String localFallback(Context ctx) {
         try { return "模块配置源暂不可用，以下是当前应用的本地记录：\n\n" + readLocal(ctx); }
