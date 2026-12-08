@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="module_description">FeishuKit：防撤回 / 防已读 / 离职档案。设置在飞书「设置 → 实验室」后的「模块设置」</string>
-    <string name="org_walker_desc">FeishuKit 组织通讯录自动巡游：进入飞书【通讯录→组织内联系人】时自动 DFS 走遍全部部门，触发懒加载以便全量归档。仅作用于飞书。</string>
+    <string name="module_description">FeishuKit：防撤回 / 已读控制 / 组织档案。独立 App 管理设置，宿主进程执行 Hook。</string>
     <!-- 设置入口文案见 FuckLarkSettings.ROW_TEXT -->
 </resources>

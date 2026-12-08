@@ -1,9 +1,9 @@
 id=com.chekayo.feishuantirecall
 name=FeishuKit
-version=1.8.16-api102
-versionCode=1038
+version=1.8.17-api102
+versionCode=1039
 author=haikow
-description=FeishuKit：防撤回 / 防已读 / 离职档案。设置在飞书「设置 → 实验室」后的「模块设置」
+description=FeishuKit：防撤回 / 已读控制 / 组织档案。独立 App 管理设置，宿主进程执行 Hook。
 minApiVersion=102
 targetApiVersion=102
 staticScope=false

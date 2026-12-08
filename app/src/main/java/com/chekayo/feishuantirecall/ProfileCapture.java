@@ -2,6 +2,7 @@ package com.chekayo.feishuantirecall;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.Context;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -41,6 +42,12 @@ public class ProfileCapture {
     static final String ACT = "com.ss.android.lark.profile.func.v3.userprofile.UserProfileActivityV3";
     static volatile File OUT;   // install 按当前目标包设(/data/data/<应用包名>/files/resign_tracker/)
 
+    private static final java.util.Map<Activity, ArchiveScope> OWNERS = new java.util.WeakHashMap<Activity, ArchiveScope>();
+    private static final java.util.concurrent.ExecutorService IO_EXEC = java.util.concurrent.Executors.newSingleThreadExecutor(
+        new java.util.concurrent.ThreadFactory() {
+            public Thread newThread(Runnable task) { Thread t = new Thread(task, "profile-archive-io"); t.setDaemon(true); return t; }
+        });
+
     // label 文本 -> 输出字段
     static String labelKey(String t) {
         if (t == null) return null;
@@ -70,6 +77,7 @@ public class ProfileCapture {
                 @Override public Object intercept(XposedInterface.Chain chain) throws Throwable {
                     Object result = chain.proceed();
                     final Activity act = (Activity) chain.getThisObject();
+                    OWNERS.put(act, ArchiveRuntime.current(act));
                     // section 数据异步加载, 排几次延时抓取(幂等, 只在抓到字段时存)
                     Handler h = new Handler(Looper.getMainLooper());
                     for (long d : new long[]{1500, 3000, 5000, 8000}) {
@@ -93,11 +101,9 @@ public class ProfileCapture {
 
     static void scrape(Activity act) {
         if (!Config.resign) return;
-        // 每次抓取前重绑账号目录（切号后写入正确账号）
-        try {
-            AccountPaths.bind(act, PKG);
-            OUT = AccountPaths.accountFile(act, PKG, AccountPaths.currentUid, "resign_tracker/profiles.json");
-        } catch (Throwable ignored) {}
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        ArchiveScope pageOwner = OWNERS.get(act);
+        if (pageOwner == null || !ArchiveRuntime.isCurrent(pageOwner)) return;
         Window w = act.getWindow();
         if (w == null) return;
         List<String> texts = new ArrayList<String>();
@@ -145,31 +151,50 @@ public class ProfileCapture {
                 if (tt.length() <= 20 && !tt.contains("@") && !tt.startsWith("+")) { name = tt; break; }
             }
         }
-        String keyId = uid != null ? uid : ("name:" + name);
+        final String keyId = uid != null ? uid : (name != null ? "name:" + name : null);
         if (keyId == null) return;
         safePut(rec, "id", uid);
         safePut(rec, "name", name);
 
+        final Context appCtx = act.getApplicationContext();
+        final ArchiveScope capturedScope = pageOwner;
+        if (capturedScope == null || !ArchiveRuntime.isCurrent(capturedScope)) return;
+        final JSONObject capturedRec = rec;
+        final String finalUid = uid;
+        final String finalName = name;
+        IO_EXEC.execute(new Runnable() {
+            @Override public void run() {
+                persistCaptured(appCtx, keyId, finalUid, finalName, capturedRec, capturedScope);
+            }
+        });
+    }
+
+    private static void persistCaptured(Context appCtx, String keyId, String uid, String name, JSONObject rec, ArchiveScope capturedScope) {
         try {
+            if (!ArchiveRuntime.isCurrent(capturedScope)) return;
+            File outFile = new File(capturedScope.directory(appCtx.getFilesDir()), "profiles.json");
+
             int total;
+            JSONObject merged = rec;
             synchronized (Config.PROFILES_LOCK) {   // 与 ProfileBulk 批量写互斥
-                JSONObject all = OUT.exists() ? new JSONObject(read(OUT)) : new JSONObject();
+                if (!ArchiveRuntime.isCurrent(capturedScope)) return;
+                JSONObject all = (outFile.exists() && outFile.length() > 0)
+                        ? new JSONObject(read(outFile)) : new JSONObject();
                 JSONObject prev = all.optJSONObject(keyId);
                 if (prev != null) {                     // 合并, 保留旧非空字段
                     java.util.Iterator<String> it = rec.keys();
                     while (it.hasNext()) { String k = it.next(); prev.put(k, rec.get(k)); }
-                    rec = prev;
+                    merged = prev;
                 }
-                rec.put("captured_at", System.currentTimeMillis());
-                all.put(keyId, rec);
-                write(OUT, all.toString(1));
+                merged.put("captured_at", System.currentTimeMillis());
+                all.put(keyId, merged);
+                File parent = outFile.getParentFile();
+                if (parent != null && !parent.isDirectory()) parent.mkdirs();
+                Config.write(outFile, all.toString(1));
                 total = all.length();
             }
             ArchiveSync.pushProfiles();
-            ModuleLog.log("[fucklark] 归档资料 " + name + " uid=" + uid
-                    + " 部门=" + rec.optString("department") + " 邮箱=" + rec.optString("email")
-                    + " 职务=" + rec.optString("position") + " 上级=" + rec.optString("leader")
-                    + " 累计=" + total);
+            ModuleLog.log("[fucklark] 当前隔离范围的单人资料已归档");
         } catch (Throwable t) {
             ModuleLog.log("[fucklark] 归档失败 " + t);
         }
@@ -194,14 +219,12 @@ public class ProfileCapture {
 
     static String read(File f) throws Exception {
         FileInputStream is = new FileInputStream(f);
-        byte[] b = new byte[(int) f.length()];
-        int off = 0, r; while (off < b.length && (r = is.read(b, off, b.length - off)) > 0) off += r;
-        is.close(); return new String(b, 0, off, "UTF-8");
-    }
-    static void write(File f, String s) throws Exception {
-        f.getParentFile().mkdirs();
-        FileOutputStream os = new FileOutputStream(f);
-        os.write(s.getBytes("UTF-8")); os.flush(); os.close();
-        f.setReadable(true, false);
+        try {
+            byte[] b = new byte[(int) f.length()];
+            int off = 0, r; while (off < b.length && (r = is.read(b, off, b.length - off)) > 0) off += r;
+            return new String(b, 0, off, "UTF-8");
+        } finally {
+            is.close();
+        }
     }
 }

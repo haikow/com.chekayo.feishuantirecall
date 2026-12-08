@@ -22,16 +22,9 @@ import com.chekayo.feishuantirecall.ModuleLog;
 import io.github.libxposed.api.XposedInterface;
 
 /**
- * 飞书离职统计 (com.ss.android.lark)
- *
- * A(追溯+持续): 进程内 hook libsqlcipher.sqlite3_key_v2 抓 contact.db 句柄, 定时查询
- *   chatters WHERE is_resigned=1, 增量并入【只增长】的持久记录 —— 即便飞书日后清掉某离职行,
- *   我们也已存档 (这就覆盖了 B 向前捕获的核心价值)。
- * 输出: /data/data/com.ss.android.lark/files/resign_tracker/resigned_all.json (累计, 按 uid 去重)
- *        + resigned_latest.json (最近一次快照原样)
- *
- * 生命周期: 不再实现 legacy 入口接口, 由唯一 modern 入口 FeishuKitModule 在
- * onPackageReady 调 {@link #install} 分发。
+ * 组织档案通过登录进程的 SDK 读取，目录按来源应用、账号与企业隔离。
+ * 范围观察器先通知独立 App 切换当前范围，再允许当前会话提交文件。
+ * 旧 native 档案方法仅保留 ABI 声明，不再启动无法确认企业归属的数据库采集循环。
  */
 public class ResignTracker {
 
@@ -43,6 +36,7 @@ public class ResignTracker {
 
     static volatile String MODULE_PATH = null;
     static volatile boolean STARTED = false;
+    static ClassLoader hostLoader;
 
     private static final Object REFRESH = new Object();
     private static volatile long refreshGeneration;
@@ -55,6 +49,7 @@ public class ResignTracker {
             refreshGeneration++;
             REFRESH.notifyAll();
         }
+        OrganizationApiCollector.requestRefresh(true);
         ModuleLog.log(TAG + ": 请求刷新 " + reason);
     }
 
@@ -117,12 +112,13 @@ public class ResignTracker {
      */
     public static void install(String packageName, ClassLoader classLoader) {
         if (!isLarkFamily(packageName) && !AntiRecall.isLarkApp(classLoader)) return;
+        hostLoader = classLoader;
         PKG = packageName;   // 锁定当前目标(主进程内唯一)
         // 只在主进程干活 (子进程无消息库/会重复)
         if (!PKG.equals(currentProcessName())) return;
 
         if (STARTED) return; STARTED = true;
-        try { installRefreshHooks(); } catch (Throwable t) { ModuleLog.log(TAG + ": refresh hook err " + t); }
+
         // 起后台线程: 先等 Application context 就绪, 再抽 so + 装 hook + 周期 dump
         Thread boot = new Thread(new Runnable() {
             @Override public void run() {
@@ -151,139 +147,13 @@ public class ResignTracker {
     }
 
     static void start(final Context ctx) throws Exception {
-        // 配置按当前目标包走(国内/国际版自适应; 与 AntiRecall 同主进程, 幂等)
-        try { Config.setFilesDir(ctx.getFilesDir()); } catch (Throwable t) { com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": setFilesDir err " + t); }
-        // 探测当前登录账号：档案/离职数据按账号隔离，避免多账号混写
-        try {
-            com.chekayo.feishuantirecall.AccountPaths.bind(ctx, PKG);
-        } catch (Throwable t) { com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": AccountPaths.bind err " + t); }
-
-        // 抽 native .so 到私有目录并加载
-        File dataDir = ctx.getFilesDir().getParentFile();
-        try {
-            com.chekayo.feishuantirecall.AccountPaths.bind(ctx, PKG);
-        } catch (Throwable t) { com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": AccountPaths.bind err " + t); }
-        File so = new File(new File(dataDir, "resign_tracker_lib"), "libresign.so");
-        so.getParentFile().mkdirs();
-        extractSo(so);
-        System.load(so.getAbsolutePath());
-        // 抓 libsqlcipher.sqlite3_key_v2 句柄的 native inline hook 无 unhook/dlclose 生命周期（06 文档 §3.1）
-        HotReloadSafety.markNativeHook("resigntracker.native-inline");
-        com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": native loaded " + so.getAbsolutePath()
-                + " uid=" + com.chekayo.feishuantirecall.AccountPaths.currentUid);
-
-        final Context appCtx = ctx;
-        Thread t = new Thread(new Runnable() {
-            @Override public void run() {
-                for (int i = 0; i < 600; i++) {
-                    try { if (nativeInit()) break; } catch (Throwable e) { com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": nativeInit err " + e); return; }
-                    sleep(150);
-                }
-                com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": nativeInit done, 等待 contact.db 句柄...");
-                long[] delays = {8000, 15000, 30000, 60000, 120000, 300000};
-                int idx = 0;
-                int profTick = 0;
-                int rosterTick = 0;
-                long processedGeneration = -1;
-                while (true) {
-                    final long generation = refreshGeneration;
-                    boolean requested = generation != processedGeneration;
-                    processedGeneration = generation;
-                    try {
-                        Config.load();
-                        if (!Config.resign) { waitForRefresh(30000, generation); continue; }
-
-                        // 1) 探测当前登录账号 → 输出目录 files/accounts/<uid>/resign_tracker
-                        String uid = com.chekayo.feishuantirecall.AccountPaths.detectUid(appCtx);
-                        if (uid != null && !uid.isEmpty()) {
-                            com.chekayo.feishuantirecall.AccountPaths.currentUid = uid;
-                        }
-                        File outDir = com.chekayo.feishuantirecall.AccountPaths.resignDir(appCtx, PKG,
-                                com.chekayo.feishuantirecall.AccountPaths.currentUid);
-                        if (outDir != null && !outDir.isDirectory()) outDir.mkdirs();
-                        // 切号后新账号目录首次使用时也迁移一次旧全局数据(幂等, 有 marker)
-                        try { com.chekayo.feishuantirecall.AccountPaths.migrateLegacy(outDir.getParentFile()); }
-                        catch (Throwable me) { com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": migrateLegacy err " + me); }
-
-                        File accAll = new File(outDir, "resigned_all.json");
-                        File accSnap = new File(outDir, "resigned_latest.json");
-                        File accProfJl = new File(outDir, "v3_bulk.jsonl");
-                        File accProf = new File(outDir, "profiles.json");
-                        File accRosterJl = new File(outDir, "roster.jsonl");
-
-                        boolean dumpProfiles = requested || profTick++ % 3 == 0;
-                        boolean dumpRoster = requested || rosterTick++ % 5 == 0;
-                        if (dumpProfiles) nativeArmProfiles(accProfJl.getAbsolutePath());
-                        if (dumpRoster) nativeArmRoster(accRosterJl.getAbsolutePath());
-                        // 2) 离职快照
-                        nativeArmDump(accSnap.getAbsolutePath());
-                        int rc = -999;
-                        for (int k = 0; k < 60 && refreshGeneration == generation; k++) {
-                            rc = nativePoll();
-                            if (rc >= 0) break;
-                            sleep(500);
-                        }
-                        if (rc >= 0) {
-                            int merged = mergeInto(accAll, accSnap);
-                            com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": 离职快照=" + rc + " 累计=" + merged
-                                    + " uid=" + uid + " -> " + accAll.getAbsolutePath());
-                            if (merged >= 0) {
-                                try { com.chekayo.feishuantirecall.ArchiveSync.pushAll(); } catch (Throwable ignored) {}
-                            }
-                        }
-
-                        // 3) V3 富资料 → 当前账号 profiles.json
-                        if (dumpProfiles) {
-                            try {
-                                int prc = -999;
-                                for (int k = 0; k < 60 && refreshGeneration == generation; k++) { prc = nativeProfileResult(); if (prc >= 0) break; sleep(500); }
-                                if (prc >= 0) {
-                                    int n = ProfileBulk.merge(accProfJl, accProf);
-                                    com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": V3富资料 dump=" + prc + " 并入=" + n + " -> " + accProf.getAbsolutePath());
-                                    try { com.chekayo.feishuantirecall.ArchiveSync.pushProfiles(); } catch (Throwable ignored) {}
-                                    accProfJl.delete();
-                                }
-                            } catch (Throwable pe) { com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": profile dump err " + pe); }
-                        }
-
-                        // 4) 全量花名册 → 当前账号 profiles.json
-                        if (dumpRoster) {
-                            try {
-                                int rrc = -999;
-                                for (int k = 0; k < 60 && refreshGeneration == generation; k++) { rrc = nativeRosterResult(); if (rrc >= 0) break; sleep(500); }
-                                if (rrc >= 0) {
-                                    int n = ProfileBulk.mergeRoster(accRosterJl, accProf);
-                                    com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": 全量花名册 dump=" + rrc + " 并入=" + n
-                                            + " uid=" + uid + " -> " + accProf.getAbsolutePath());
-                                    try { com.chekayo.feishuantirecall.ArchiveSync.pushProfiles(); } catch (Throwable ignored) {}
-                                    accRosterJl.delete();
-                                }
-                            } catch (Throwable re) { com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": roster dump err " + re); }
-                        }
-                    } catch (Throwable e) { com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": dump err " + e); }
-                    waitForRefresh(requested ? 1500 : delays[Math.min(idx++, delays.length - 1)], generation);
-                }
-            }
-        }, "lark-resign-tracker");
-        t.setDaemon(true);
-        // while(true) 轮询常驻线程（06 文档 §3.2）
-        HotReloadSafety.markThread("resigntracker.tracker-thread");
-        t.start();
-        // 启动稍后推一次已有档案/离职名单副本到模块进程（等 Application/Context 就绪）
-        Thread pushOnce = new Thread(new Runnable() {
-            @Override public void run() {
-                try { Thread.sleep(3000); } catch (InterruptedException ignored) {}
-                try { com.chekayo.feishuantirecall.ArchiveSync.pushAll(); }
-                catch (Throwable t) { com.chekayo.feishuantirecall.ModuleLog.log(TAG + ": startup archive push err " + t); }
-            }
-        }, "lark-archive-push");
-        pushOnce.setDaemon(true);
-        // 06 文档 §3.2 明确列出的 archive push thread
-        HotReloadSafety.markThread("resigntracker.archive-push-thread");
-        pushOnce.start();
+        Config.setFilesDir(ctx.getFilesDir());
+        com.chekayo.feishuantirecall.ArchiveRuntime.install(ctx, hostLoader);
+        OrganizationApiCollector.install(ctx, hostLoader);
+        HotReloadSafety.markThread("archive-scope-runtime");
+        ModuleLog.log(TAG + ": 组织 API 与账号企业隔离调度已安装");
     }
 
-    /** 把本次快照 union 进累计文件 (按 id 去重; 新 id 记 first_seen; 每次刷新 name/last_seen)。返回累计人数。 */
     static int mergeInto(File allFile, File snapFile) {
         synchronized (Config.PROFILES_LOCK) {
             try {

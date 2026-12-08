@@ -1,27 +1,39 @@
 package com.chekayo.feishuantirecall;
 
 import java.io.File;
+import java.io.IOException;
 
 /** 推送的账号由发送方提供，接收进程不以自己缓存的账号猜测归属。 */
 final class ArchiveReplicaStore {
+    private static final int MAX_BYTES = 16 * 1024 * 1024;
+
     static synchronized void save(File files, String uid, String name, byte[] bytes) throws Exception {
+        throw new SecurityException("旧同步协议未提供企业和当前会话修订，拒绝写入");
+    }
+
+    static synchronized void save(File files, ArchiveScope scope, String name, byte[] bytes) throws Exception {
+        if (files == null || scope == null || !ArchiveScopeStore.accepts(files, scope))
+            throw new SecurityException("档案范围已变化，拒绝旧任务");
         if (name == null || !name.matches("[A-Za-z0-9_]+\\.(json|txt)"))
             throw new IllegalArgumentException("invalid archive name");
-        boolean scoped = uid != null && uid.matches("[A-Za-z0-9_-]+") && !"unknown".equals(uid);
-        String relative = name.endsWith(".json") ? "resign_tracker/" + name : name;
-        String text = new String(bytes, "UTF-8");
-        if (scoped) {
-            write(new File(files, "accounts/" + uid + "/" + relative), text);
-            // 显示账号与实际写入的账号保持一致，进程重启后也能恢复。
-            write(new File(files, "archive_active_uid.txt"), uid);
-            AccountPaths.currentUid = uid;
+        if (bytes == null || bytes.length == 0 || bytes.length > MAX_BYTES) throw new IllegalArgumentException("invalid payload");
+        if (name.endsWith(".json")) new org.json.JSONObject(new String(bytes, "UTF-8"));
+        // 控制范围、文件写入共用同一锁，提交不能与账号切换交错。
+        synchronized (ArchiveScopeStore.class) {
+            if (!ArchiveScopeStore.accepts(files, scope)) throw new SecurityException("Stale archive scope");
+            ArchiveScopeStore.ensure(files, scope);
+            if ("employment_events.json".equals(name)) {
+                synchronized (EmploymentEvents.class) {
+                org.json.JSONObject incoming = new org.json.JSONObject(new String(bytes, "UTF-8"));
+                File destination = new File(scope.directory(files), name);
+                org.json.JSONObject current = ArchiveScopeStore.read(destination);
+                ArchiveScopeStore.write(destination, EmploymentEvents.mergeReplica(current, incoming).toString());
+                return;
+                }
+            }
+            ArchiveScopeStore.writeBytes(new File(scope.directory(files), name), bytes);
         }
-        write(new File(files, relative), text);
     }
-    private static void write(File file, String text) throws Exception {
-        File parent = file.getParentFile();
-        if (!parent.isDirectory() && !parent.mkdirs()) throw new java.io.IOException("cannot create archive directory");
-        Config.write(file, text);
-    }
+
     private ArchiveReplicaStore() {}
 }

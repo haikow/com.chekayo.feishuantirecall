@@ -19,19 +19,26 @@ final class MessageTimeDisplay {
     private static volatile String installStatus = "未扫描";
     static String status() { return installStatus; }
     private static volatile int timeViewId;
+    private static final Map<TextView, BlueprintOwner> BLUEPRINT_FORCED = new WeakHashMap<TextView, BlueprintOwner>();
+    private static final class BlueprintOwner {
+        final BlueprintTimeAccess access;
+        final java.lang.ref.WeakReference<Object> block, layout;
+        BlueprintOwner(BlueprintTimeAccess access, Object block, Object layout) {
+            this.access = access; this.block = new java.lang.ref.WeakReference<Object>(block);
+            this.layout = new java.lang.ref.WeakReference<Object>(layout);
+        }
+        void remove() { try { if (block.get() != null && layout.get() != null) access.remove(block.get(), layout.get()); } catch (Throwable ignored) { } }
+    }
+
     private static boolean reportedTimeView, reportedBindingError;
+    private static final java.util.Set<Method> SEEN_BINDINGS = new java.util.HashSet<Method>();
     private static final Map<Class<?>, Method[]> TIMESTAMPS =
             new java.util.concurrent.ConcurrentHashMap<Class<?>, Method[]>();
     private static java.io.File anchorFile;
     private static String anchorIdentity;
     private static volatile boolean anchorConfirmed;
-    private static final class State {
-        long seconds;
-        CharSequence original;
-        int visibility;
-        State(long seconds, TextView tv) {
-            this.seconds = seconds; original = tv.getText(); visibility = tv.getVisibility();
-        }
+    private static final class State extends MessageTimeLabel {
+        State(long seconds, TextView view) { super(seconds, view); }
     }
 
     /** 扫描只在后台线程执行，避免枚举宿主消息渲染类阻塞首屏。 */
@@ -77,6 +84,7 @@ final class MessageTimeDisplay {
                     cached = null;
                 }
             }
+            boolean blueprintInstalled = installBlueprint(loader);
             final java.util.List<Method> bindings;
             if (cached == null) {
                 Diag.w("时间锚点: 开始后台扫描");
@@ -84,12 +92,16 @@ final class MessageTimeDisplay {
                 bindings = findBindings(loader);
                 Diag.w("时间锚点: 扫描结束 candidates=" + bindings.size() + " elapsedMs="
                         + (android.os.SystemClock.elapsedRealtime() - scanStart));
-                if (bindings.isEmpty()) throw new NoSuchMethodException("没有可用的时间绑定候选");
+                if (bindings.isEmpty() && !blueprintInstalled) throw new NoSuchMethodException("没有可用的时间绑定候选");
             } else {
                 bindings = java.util.Collections.singletonList(cached);
             }
+            java.util.HashSet<Method> dispatches = new java.util.HashSet<Method>();
             for (final Method binding : bindings) {
-                ViewHookAdapter.hook(binding, new ViewHookAdapter.Callback() {
+                final Method dispatch = MessageBindingEntry.resolve(binding);
+                if (!dispatches.add(dispatch)) continue;
+                if (dispatch != binding) Diag.w("时间锚点: 使用泛型分发入口 " + dispatch.toGenericString());
+                ViewHookAdapter.hook(dispatch, new ViewHookAdapter.Callback() {
                     @Override protected void beforeHookedMethod(ViewHookAdapter.Param p) { beforeBind(p.args[0]); }
                     @Override protected void afterHookedMethod(ViewHookAdapter.Param p) { afterBind(binding, p.args[0], p.args[1]); }
                 });
@@ -104,6 +116,7 @@ final class MessageTimeDisplay {
                     if (state.seconds > 0) p.args[0] = View.VISIBLE;
                 }
             }, int.class);
+            installTimeClick();
             installed = true;
             installStatus = "候选已安装 " + bindings.size() + "，等待 time_tv 验证";
             Diag.w("时间锚点: hook 已安装 candidates=" + bindings.size());
@@ -251,7 +264,56 @@ final class MessageTimeDisplay {
         return ((Number) accessors[1].invoke(owner)).longValue();
     }
 
+    private static boolean installBlueprint(ClassLoader loader) {
+        try {
+            final BlueprintTimeAccess access = new BlueprintTimeAccess(loader);
+            Method dispatch = access.binding;
+            for (Method method : dispatch.getDeclaringClass().getDeclaredMethods()) {
+                Class<?>[] args = method.getParameterTypes();
+                if (method.isBridge() && method.isSynthetic() && args.length == 3 && args[2] == Object.class
+                        && args[0] == dispatch.getParameterTypes()[0] && args[1] == dispatch.getParameterTypes()[1]) {
+                    dispatch = method; break;
+                }
+            }
+            ViewHookAdapter.hook(dispatch, new ViewHookAdapter.Callback() {
+                @Override protected void beforeHookedMethod(ViewHookAdapter.Param p) {
+                    try { TextView view = access.view(p.thisObject, p.args[1], false);
+                        if (view != null) { State state = VIEWS.remove(view); if (state != null) restore(view, state); BLUEPRINT_FORCED.remove(view); }
+                    } catch (Throwable ignored) { }
+                }
+                @Override protected void afterHookedMethod(ViewHookAdapter.Param p) {
+                    if (!Config.messageTimeAlways && !Config.messageTimeFormatting) return;
+                    try {
+                        boolean exists = access.view(p.thisObject, p.args[1], false) != null;
+                        TextView view = access.view(p.thisObject, p.args[1], Config.messageTimeAlways);
+                        if (view == null) return;
+                        long seconds = timestamp(p.args[2]); if (seconds <= 0) return;
+                        State state = new State(seconds, view); VIEWS.put(view, state); apply(view, state);
+                        if (!exists && Config.messageTimeAlways) BLUEPRINT_FORCED.put(view, new BlueprintOwner(access, p.thisObject, p.args[1]));
+                        installStatus = "已命中 Blueprint 消息时间";
+                        Diag.once("时间锚点: Blueprint 原生时间控件实际绑定成功");
+                    } catch (Throwable error) { Diag.once("Blueprint 时间绑定失败: " + error.getClass().getSimpleName()); }
+                }
+            });
+            Diag.w("时间锚点: Blueprint 时间入口已安装 " + dispatch.toGenericString());
+            return true;
+        } catch (Throwable error) { Diag.once("Blueprint 时间入口不可用: " + error.getClass().getSimpleName()); return false; }
+    }
+
     private static TextView findTime(Object holder) {
+        // The footer holder can retain an unrelated root/slot in its base class.
+        // Prefer its actual time TextView, checked by resource identity, over that root.
+        if (holder != null) for (Class<?> type = holder.getClass(); type != null; type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || !TextView.class.isAssignableFrom(field.getType())) continue;
+                try {
+                    field.setAccessible(true); TextView view = (TextView) field.get(holder);
+                    if (view != null && "time_tv".equals(view.getResources().getResourceEntryName(view.getId()))) {
+                        timeViewId = view.getId(); return view;
+                    }
+                } catch (Throwable ignored) { }
+            }
+        }
         View root = holderRoot(holder);
         if (root == null) return null;
         int id = timeViewId;
@@ -308,6 +370,8 @@ final class MessageTimeDisplay {
         if (!Config.messageTimeAlways && !Config.messageTimeFormatting) return;
         try {
             TextView tv = findTime(holder);
+            if (Config.diaglog && SEEN_BINDINGS.add(binding))
+                Diag.w("时间锚点: 候选实际调用 " + binding.toGenericString() + " timeView=" + (tv != null));
             if (tv == null) return;
             long seconds = timestamp(model);
             if (seconds <= 0) return;
@@ -346,38 +410,50 @@ final class MessageTimeDisplay {
         writer.start();
     }
 
-    private static CharSequence nativeText(State state) {
-        if (state.original != null && state.original.length() > 0) return state.original;
-        return MessageTimeFormat.format(state.seconds, "{relative} HH:mm:ss");
-    }
     private static void apply(TextView tv, State state) {
         changing = true;
         try {
-            // 两个开关都关闭时完全恢复宿主文本和可见性，不参与消息行渲染。
-            if (!Config.messageTimeAlways && !Config.messageTimeFormatting) {
-                tv.setText(state.original);
-                tv.setVisibility(state.visibility);
-                return;
-            }
-            if (Config.messageTimeAlways && state.seconds > 0) {
-                tv.setText(Config.messageTimeFormatting ? MessageTimeFormat.format(state.seconds, Config.messageTimePattern)
-                        : nativeText(state));
-                tv.setVisibility(View.VISIBLE);
-            } else {
-                tv.setText(Config.messageTimeFormatting && state.seconds > 0
-                        ? MessageTimeFormat.format(state.seconds, Config.messageTimePattern) : state.original);
-                tv.setVisibility(state.visibility);
-            }
+            state.apply(tv, Config.messageTimeAlways, Config.messageTimeFormatting, Config.messageTimePattern);
         } finally { changing = false; }
     }
     private static void restore(TextView tv, State state) {
         changing = true;
-        try { tv.setText(state.original); tv.setVisibility(state.visibility); }
+        try { state.restore(tv); }
         finally { changing = false; }
     }
+
+    private static void installTimeClick() {
+        try {
+            HookRuntime.hook(View.class.getMethod("performClick"), "message.time.click", new io.github.libxposed.api.XposedInterface.Hooker() {
+                @Override public Object intercept(io.github.libxposed.api.XposedInterface.Chain chain) throws Throwable {
+                    Object receiver = chain.getThisObject();
+                    if (changing || Looper.myLooper() != Looper.getMainLooper() || !(receiver instanceof TextView)) return chain.proceed();
+                    TextView view = (TextView) receiver; State state = VIEWS.get(view);
+                    MessageTimeLabel.Click before = state == null ? null : state.beforeClick(view);
+                    Object result = chain.proceed();
+                    if (before == null || VIEWS.get(view) != state) return result;
+                    changing = true;
+                    try {
+                        if (state.afterClick(view, before, Config.messageTimeAlways, Config.messageTimeFormatting, Config.messageTimePattern)) {
+                            Diag.once("消息时间点击切换已命中"); return Boolean.TRUE;
+                        }
+                        VIEWS.remove(view); state.restore(view); return result;
+                    } finally { changing = false; }
+                }
+            });
+            Diag.once("消息时间点击切换入口已安装");
+        } catch (Throwable ignored) { Diag.w("消息时间点击入口不可用，保留时间显示"); }
+    }
+
     static void onConfigChanged() {
         MAIN.post(new Runnable() {
             @Override public void run() {
+                if (!Config.messageTimeAlways) {
+                    for (TextView view : new ArrayList<TextView>(BLUEPRINT_FORCED.keySet())) {
+                        BlueprintOwner owner = BLUEPRINT_FORCED.remove(view); if (owner != null) owner.remove();
+                        State state = VIEWS.remove(view); if (state != null && view != null) restore(view, state);
+                    }
+                }
                 for (TextView tv : new ArrayList<TextView>(VIEWS.keySet())) {
                     State state = VIEWS.get(tv);
                     if (tv != null && state != null) apply(tv, state);
