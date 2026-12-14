@@ -113,6 +113,10 @@ jobs:
           fi
           ls -la dist/
 
+      - name: Run unit & regression tests before 3-channel publish
+        run: |
+          bash scripts/ci/run_unit_tests.sh "$GITHUB_WORKSPACE"
+
       - name: Generate release notes
         run: |
           bash scripts/ci/gen_notes.sh "${{ steps.meta.outputs.tag }}" dist/ > dist/RELEASE_NOTES.md
