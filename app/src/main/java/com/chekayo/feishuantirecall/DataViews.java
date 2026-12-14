@@ -1076,7 +1076,16 @@ final class DataViews {
 
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
+                    if (!Config.resign) {
+                        Toast.makeText(ctx, "请先开启「离职同事统计」", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (ArchiveRuntime.current(ctx) == null) {
+                        Toast.makeText(ctx, "当前账号或企业尚未确认，请确认已登录并重启飞书", Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     ArchiveSync.requestRefresh(ctx);
+                    Toast.makeText(ctx, "已开始刷新离职名单", Toast.LENGTH_SHORT).show();
                     triggerLoad.run();
                 }
             });
@@ -1714,7 +1723,19 @@ final class DataViews {
                 public void run() { if (dialog.isShowing()) { load.run(); MAIN.postDelayed(this, 2000); } }
             };
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
-                public void onClick(View view) { ArchiveSync.requestRefresh(ctx); load.run(); }
+                public void onClick(View view) {
+                    if (!Config.resign) {
+                        Toast.makeText(ctx, "请先开启「离职同事统计」", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (ArchiveRuntime.current(ctx) == null) {
+                        Toast.makeText(ctx, "当前账号或企业尚未确认，请确认已登录并重启飞书", Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    ArchiveSync.requestRefresh(ctx);
+                    Toast.makeText(ctx, "已开始刷新当前组织", Toast.LENGTH_SHORT).show();
+                    load.run();
+                }
             });
             dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
                 public void onDismiss(DialogInterface ignored) { MAIN.removeCallbacks(poll); MAIN.removeCallbacks(applyFilter); }

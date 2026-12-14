@@ -336,8 +336,16 @@ final class SettingsPanel {
                 Ui.ACCENT, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try {
+                    if (!Config.resign) {
+                        Toast.makeText(ctx, "请先开启「离职同事统计」", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (ArchiveRuntime.current(ctx) == null) {
+                        Toast.makeText(ctx, "当前账号或企业尚未确认，请先登录并重启飞书", Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     ArchiveSync.requestRefresh(ctx);
-                    Toast.makeText(ctx, "已请求刷新组织与成员档案", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(ctx, "已请求迁移旧档案并刷新组织与成员档案", Toast.LENGTH_SHORT).show();
                 } catch (Throwable t) {
                     Toast.makeText(ctx, "刷新请求失败: " + t, Toast.LENGTH_LONG).show();
                 }

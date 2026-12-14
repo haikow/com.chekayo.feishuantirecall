@@ -106,9 +106,11 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
 
     static void start(final Context ctx, final ClassLoader hostLoader) throws Exception {
         Config.setFilesDir(ctx.getFilesDir());
+        com.chekayo.feishuantirecall.Diag.setFilesDir(ctx.getFilesDir());
         com.chekayo.feishuantirecall.ArchiveRuntime.install(ctx, hostLoader);
         OrganizationApiCollector.install(ctx, hostLoader);
         XposedBridge.log(TAG + ": 组织 API 调度已安装，档案使用 SDK 账号与企业范围");
+        com.chekayo.feishuantirecall.Diag.w("成员档案服务已启动，等待确认账号与企业范围");
         // 旧 native 采集持有数据库句柄，无法证明其所属当前企业；不再写入新隔离档案。
         // 消息防撤回的 native 初始化仍由 AntiRecall 独立负责。
     }

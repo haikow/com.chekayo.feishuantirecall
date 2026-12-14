@@ -49,8 +49,35 @@ final class ArchiveSettings {
             }
         });
         parent.addView(row); parent.addView(Ui.dividerRow(context));
-        parent.addView(Ui.navRow(context, "立即刷新当前组织", "只读取当前账号、企业可访问的成员档案", Ui.ACCENT,
-                new View.OnClickListener() { public void onClick(View v) { ArchiveSync.requestRefresh(context); } }));
+        final View refreshRow = Ui.navRow(context, "立即刷新当前组织", AccountPaths.label(context), Ui.ACCENT,
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        if (!Config.resign) {
+                            Toast.makeText(context, "请先在「核心」开启「离职同事统计」", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        if (ArchiveRuntime.current(context) == null) {
+                            Toast.makeText(context, "当前账号或企业尚未确认，请先登录并重启飞书", Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        ArchiveSync.requestRefresh(context);
+                        Toast.makeText(context, "已请求迁移旧档案并刷新当前组织", Toast.LENGTH_SHORT).show();
+                    }
+                });
+        final TextView scopeSubtitle = (TextView) ((android.view.ViewGroup) ((android.view.ViewGroup) refreshRow).getChildAt(0)).getChildAt(1);
+        final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+        final Runnable refreshScopeLabel = new Runnable() {
+            public void run() {
+                if (!refreshRow.isAttachedToWindow()) return;
+                scopeSubtitle.setText(AccountPaths.label(context));
+                ui.postDelayed(this, 2000);
+            }
+        };
+        refreshRow.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            public void onViewAttachedToWindow(View view) { ui.removeCallbacks(refreshScopeLabel); ui.post(refreshScopeLabel); }
+            public void onViewDetachedFromWindow(View view) { ui.removeCallbacks(refreshScopeLabel); }
+        });
+        parent.addView(refreshRow);
         if (Config.MODULE_PKG.equals(context.getPackageName())) {
             parent.addView(Ui.dividerRow(context));
             parent.addView(Ui.navRow(context, "档案来源应用", "多个飞书应用分别保存，选择当前查看的来源", Ui.ACCENT,

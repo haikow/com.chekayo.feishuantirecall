@@ -230,8 +230,13 @@ final class LogViewer {
             text.setVisibility(View.VISIBLE); cards.setVisibility(View.GONE);
             if (snapshot.isEmpty()) {
                 copy.setEnabled(false); status.setText("暂无日志 · 0 条记录");
-                text.setText(Config.MODULE_PKG.equals(context.getPackageName())
-                        ? "暂无当前应用的本地日志。\n\n飞书进程的诊断日志，请从飞书内的模块设置面板查看。" : "暂无日志");
+                if (Config.MODULE_PKG.equals(context.getPackageName())) {
+                    text.setText("暂无当前应用的本地日志。\n\n飞书进程的诊断日志，请从飞书内的模块设置面板查看。");
+                } else if (diagnostic && !Config.diaglog) {
+                    text.setText("暂无日志\n\n诊断日志开关当前未开启，请先在「核心 → 诊断日志」打开后再复现。");
+                } else {
+                    text.setText("暂无日志");
+                }
                 return;
             }
             if (diagnostic && report != null) {
