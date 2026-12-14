@@ -21,6 +21,11 @@ final class ArchiveReplicaStore {
         // 控制范围、文件写入共用同一锁，提交不能与账号切换交错。
         synchronized (ArchiveScopeStore.class) {
             if (!ArchiveScopeStore.accepts(files, scope)) throw new SecurityException("Stale archive scope");
+            if (HistoricalArchiveScanner.isSnapshotFileName(name)) {
+                File snapDir = HistoricalArchiveScanner.hostSnapshotDir(files, scope.source);
+                ArchiveScopeStore.writeBytes(new File(snapDir, name), bytes);
+                return;
+            }
             ArchiveScopeStore.ensure(files, scope);
             if ("employment_events.json".equals(name)) {
                 synchronized (EmploymentEvents.class) {

@@ -1,11 +1,11 @@
 {
-  "versionCode": 40,
-  "versionName": "1.8.18",
-  "changelog": "· 修复升级 1.8.17 后旧离职名单与全员档案显示为空的问题：范围就绪及采集启动前即刻幂等迁移本宿主旧档案，不再依赖组织部门遍历完成。\n· 放宽当前账号专属旧目录（兼容 7.x 数字 UID 与 8.x MD5 哈希目录）缺失 tenant_id 且无企业冲突的历史离职与资料迁移，并保留 chatter_type。\n· 健壮化 Passport 身份读取，将范围同步、迁移与组织采集关键事件写入脱敏诊断日志。\n· 记录页实时展示账号/企业状态，补齐手动刷新反馈及诊断日志开关未开启提示。",
+  "versionCode": 41,
+  "versionName": "1.8.19",
+  "changelog": "· 修复升级 1.8.18 后无法查看过往账号/旧企业历史离职名单与全员档案的问题：默认恢复跨全部账号及历史存档的只读去重聚合展示，并自动推导补齐企业名称。\n· 离职名单与全员档案顶部新增「查看范围」切换条，支持在「全部账号（含过往存档）」「仅当前账号」及各历史企业/历史登录账号间一键筛选，保持当前账号采集写入与新离职提醒严格隔离。\n· 补齐过往与当前同事详情页「打开资料卡」能力（飞书内设置与桌面 FeishuKit 入口双端可用），并适配飞书 8.x UserProfileActivityV4：再次打开前同事资料卡发现已离职时，立即保留原有部门/职务明细并同步更新至离职名单。\n· 修复飞书定制版及 API 102 下防已读回复后不补报已读、Android 11+ 包可见性导致配置源 Unknown authority 及 ColorOS 打开桌面端拉取同步失败的问题（#16）。\n· 贡献者名单新增 @a251231。",
   "channel": "https://t.me/fucklark",
   "downloads": [
-    "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/40-1.8.18",
+    "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/41-1.8.19",
     "https://t.me/fucklark"
   ],
-  "download": "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/40-1.8.18"
+  "download": "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/41-1.8.19"
 }

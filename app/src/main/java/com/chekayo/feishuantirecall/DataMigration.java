@@ -253,7 +253,8 @@ public final class DataMigration {
         }
     }
     private static boolean allowedScoped(String path) {
-        return path.matches("archive_v2/[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+/accounts/[1-9][0-9]{0,23}/tenants/[1-9][0-9]{0,23}/(profiles|resigned_all|employment_events|archive_sync_meta|organization_tree)\\.json");
+        return path.matches("archive_v2/[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+/accounts/[1-9][0-9]{0,23}/tenants/[1-9][0-9]{0,23}/(profiles|resigned_all|employment_events|archive_sync_meta|organization_tree)\\.json")
+                || path.matches("archive_v2/[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+/history_snapshot/(history_profiles|history_resigned)\\.json");
     }
     static boolean allowed(String path) {
         if (path == null || path.isEmpty() || path.startsWith("/")

@@ -635,6 +635,8 @@ final class SettingsPanel {
         addContributor(ctx, contributors, "naiheSH", "修复消息速览搜索页闪退问题", "N");
         contributors.addView(Ui.dividerRow(ctx));
         addContributor(ctx, contributors, "HansYeoh", "飞书 8.x 适配与双 provider hook", "H");
+        contributors.addView(Ui.dividerRow(ctx));
+        addContributor(ctx, contributors, "a251231", "旧档案迁移与企业隔离修复、架构与 CI 门禁优化", "A");
         box.addView(contributors);
         box.addView(Ui.footer(ctx, "感谢所有参与适配、测试和反馈的贡献者"));
     }

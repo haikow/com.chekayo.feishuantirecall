@@ -16,9 +16,10 @@ public final class ArchiveRuntime {
     private static volatile ArchiveScope session;
     private static volatile ArchiveOptions options = new ArchiveOptions(true, 60);
     private static boolean installed;
+    private static java.util.concurrent.ScheduledExecutorService workerExecutor;
     private static long revision;
     private static String sentFingerprint = "";
-    private static long lastPushAttempt;
+    private static long lastPushAttempt = -10000L;
 
     public static synchronized void install(Context app, ClassLoader hostLoader) {
         if (installed) return;
@@ -26,10 +27,35 @@ public final class ArchiveRuntime {
         java.util.concurrent.ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
             public Thread newThread(Runnable run) { Thread thread = new Thread(run, "archive-scope-watch"); thread.setDaemon(true); return thread; }
         });
+        workerExecutor = worker;
         worker.scheduleWithFixedDelay(new Runnable() {
             public void run() { try { tick(); } catch (Throwable ignored) { Diag.once("档案范围同步暂不可用，将自动重试"); } }
         }, 0, 2, TimeUnit.SECONDS);
         if (app.getApplicationContext() instanceof Application) DepartureBanner.install((Application) app.getApplicationContext());
+    }
+
+    /** 桌面模块打开请求拉取时：在后台先激活当前范围（规避 ColorOS 等拦截后台拉起导致尚未 activate），再立即推送全量副本与历史快照。 */
+    public static void onPullRequested() {
+        Runnable task = new Runnable() {
+            @Override public void run() {
+                try {
+                    synchronized (ArchiveRuntime.class) {
+                        sentFingerprint = "";
+                        lastPushAttempt = -10000L;
+                    }
+                    ArchiveSync.invalidateHistoryPushCache();
+                    tick();
+                } catch (Throwable ignored) { }
+            }
+        };
+        java.util.concurrent.ScheduledExecutorService exec = workerExecutor;
+        if (exec != null) {
+            exec.execute(task);
+        } else {
+            Thread t = new Thread(task, "archive-pull-now");
+            t.setDaemon(true);
+            t.start();
+        }
     }
 
     public static ArchiveScope readOwner(Context ctx, ClassLoader hostLoader) {
@@ -138,7 +164,8 @@ public final class ArchiveRuntime {
                 for (long id : acknowledged) ids.add(id);
                 synchronized (Config.PROFILES_LOCK) { EmploymentEvents.acknowledge(expected.directory(ctx.getFilesDir()), ids); }
             }
-            String fingerprint = expected.key() + ":" + expected.revision;
+            String fingerprint = expected.key() + ":" + expected.revision
+                    + "|" + HistoricalArchiveScanner.hostRawFingerprint(ctx.getFilesDir());
             for (String name : ArchiveScopeStore.JSON_FILES) {
                 File file = new File(expected.directory(ctx.getFilesDir()), name);
                 fingerprint += ":" + file.length() + ":" + file.lastModified();

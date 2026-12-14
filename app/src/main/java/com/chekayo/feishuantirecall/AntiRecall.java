@@ -54,8 +54,8 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
         g_lark_mark = 0;
         return false;
     }
-    static final String MODULE_VERSION = "1.8.18";
-    static final int MODULE_VERSION_CODE = 40;   // 与 AndroidManifest versionCode 同步; 更新检查比对用
+    static final String MODULE_VERSION = "1.8.19";
+    static final int MODULE_VERSION_CODE = 41;   // 与 AndroidManifest versionCode 同步; 更新检查比对用
 
     // 签名自校验: 运行 APK 的证书 SHA-256(=SHA256(signature.toByteArray()))。重打包必须重签名 -> 证书变 -> 检测到篡改。
     static final String EXPECTED_SIG = "0cc1410f036279be41e112726687480a92e9f0a3bb5bfae09c9a23c4a764ccfd";
@@ -163,8 +163,10 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
                     } else if (isMain && ArchiveSync.ACTION_REFRESH.equals(act)) {
                         com.chekayo.larkresign.ResignTracker.requestRefresh("桌面刷新请求");
                     } else if (isMain && ArchiveSync.ACTION_PULL.equals(act)) {
-                        // 桌面入口请求档案副本 → 推 profiles + 离职名单
-                        ArchiveSync.pushAll();
+                        // 桌面入口请求档案副本 → 后台先 archiveActivate 再推当前范围与历史聚合快照
+                        ArchiveRuntime.onPullRequested();
+                    } else if (isMain && ArchiveSync.ACTION_OPEN_PROFILE.equals(act)) {
+                        handleOpenProfileFromModule(c, i.getStringExtra("token"));
                     }
                 }
             };
@@ -173,6 +175,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
             if (isMain) {
                 syncFilter.addAction(ArchiveSync.ACTION_PULL);
                 syncFilter.addAction(ArchiveSync.ACTION_REFRESH);
+                syncFilter.addAction(ArchiveSync.ACTION_OPEN_PROFILE);
             }
             // 必须 EXPORTED：发送方是模块桌面进程（另一 UID），NOT_EXPORTED 会收不到
             if (android.os.Build.VERSION.SDK_INT >= 33) {
@@ -184,11 +187,34 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
             // Context 就绪后再与模块权威源对齐一次；仅主进程启动定时轮询，避免子进程反复冲击 ConfigProvider
             try {
                 Config.loadAndAnnounce();
-                if (isMain) Config.startPolling();
+                if (isMain) {
+                    Config.startPolling();
+                    handleOpenProfileFromModule(c, "");
+                }
             } catch (Throwable ignored) {}
         } catch (Throwable t) {
             XposedBridge.log("[fucklark] config bridge bind failed: " + t);
         }
+    }
+
+    static void handleOpenProfileFromModule(final android.content.Context c, final String token) {
+        if (c == null) return;
+        Thread worker = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    android.os.Bundle res = c.getContentResolver().call(
+                            ConfigProvider.URI, "consumeOpenProfile", token == null ? "" : token, null);
+                    if (res == null || !res.getBoolean("ok")) return;
+                    final String uid = res.getString("uid", "");
+                    if (!ProfileBulk.isValidNumericUid(uid)) return;
+                    new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                        @Override public void run() { DataViews.openChat(c, uid); }
+                    }, 180L);
+                } catch (Throwable ignored) { }
+            }
+        }, "feishukit-open-profile");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     @Override
@@ -778,25 +804,34 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
     static final String IM_MSG_SERVICE_V2 = "com.ss.android.lark.im.sdk.service.ImSdkMessageServiceImplV2";
     static final String KN_CB_CLASS = "com.larksuite.framework.callback.IGetDataCallback";
 
-    /** 在 impl 类按签名形状发现 Kn 候选: void 实例方法, 参数=(同包类型, cb); 返回全部命中(空=零命中)。
-        真机 8.1.12 实测多义(同形状方法不止一个) —— 多候选全挂截获, 重放方法由调用栈定夺。 */
+    /** 在 impl 类按签名形状发现 Kn 候选: void 实例方法, 参数=(请求对象, cb)。
+        优先匹配同包参数类型；定制版/R8 重打包导致参数迁出同包时回落接受任意非系统对象类型，
+        再由 KnCaptureHook 携带的真实 Method 引用在首次构造读请求时精确锁定。 */
     static java.util.List<java.lang.reflect.Method> discoverKn(Class<?> impl, Class<?> cb) {
-        String pkg = impl.getName().substring(0, impl.getName().lastIndexOf('.'));
-        java.util.List<java.lang.reflect.Method> hits = new java.util.ArrayList<java.lang.reflect.Method>();
+        int dot = impl.getName().lastIndexOf('.');
+        String pkg = dot > 0 ? impl.getName().substring(0, dot) : "";
+        java.util.List<java.lang.reflect.Method> samePkg = new java.util.ArrayList<java.lang.reflect.Method>();
+        java.util.List<java.lang.reflect.Method> repackaged = new java.util.ArrayList<java.lang.reflect.Method>();
         for (java.lang.reflect.Method mm : impl.getDeclaredMethods()) {
             if (!void.class.equals(mm.getReturnType())
                     || java.lang.reflect.Modifier.isStatic(mm.getModifiers())) continue;
             Class<?>[] ps = mm.getParameterTypes();
             if (ps.length != 2 || !cb.equals(ps[1])) continue;
-            if (ps[0].isPrimitive() || !ps[0].getName().startsWith(pkg + ".")) continue;
-            hits.add(mm);
+            Class<?> p0 = ps[0];
+            if (p0.isPrimitive() || p0.isArray()) continue;
+            String n0 = p0.getName();
+            if (!pkg.isEmpty() && n0.startsWith(pkg + ".")) {
+                samePkg.add(mm);
+            } else if (!n0.startsWith("java.") && !n0.startsWith("javax.") && !n0.startsWith("android.")) {
+                repackaged.add(mm);
+            }
         }
-        return hits;
+        return !samePkg.isEmpty() ? samePkg : repackaged;
     }
 
     /**
-     * 按“同包请求对象 + 框架回调 + void 返回”发现已读发送入口。
-     * 多候选全部截获，首次真实读请求再用调用栈确认；零候选时只保留构造器兜底。
+     * 按“请求对象 + 框架回调 + void 返回”发现已读发送入口。
+     * 多候选全部截获并在线程槽携带候选 Method 引用，首次真实读请求直接精确确认（不依赖 LSPlant 栈帧类名）。
      */
     static void installKnReplay(ClassLoader cl) {
         try {
@@ -806,7 +841,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
             if (cands.isEmpty()) throw new IllegalStateException("Kn 签名形状零命中");
             StringBuilder matched = new StringBuilder();
             for (java.lang.reflect.Method c : cands) {
-                XposedBridge.hookMethod(c, new KnCaptureHook());
+                XposedBridge.hookMethod(c, new KnCaptureHook(c));
                 if (matched.length() > 0) matched.append(" | ");
                 matched.append(c.toGenericString());
             }
@@ -862,15 +897,30 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
         }
     }
 
-    /** Kn 入口截获: before 落线程槽(保存旧槽), after 恢复(不越过调用生命周期污染后续构造)。 */
+    static void confirmKnFromSlot(Object[] kn) {
+        if (!knLearnPending) return;
+        if (kn != null && kn.length >= 4 && kn[3] instanceof java.lang.reflect.Method) {
+            setKnMethod((java.lang.reflect.Method) kn[3]);
+            return;
+        }
+        learnKnMethodFromStack();
+    }
+
+    /** Kn 入口截获: before 落线程槽(保存旧槽并携带本次候选 Method), after 恢复。 */
     static class KnCaptureHook extends XC_MethodHook {
+        final java.lang.reflect.Method target;
+        KnCaptureHook() { this.target = null; }
+        KnCaptureHook(java.lang.reflect.Method target) { this.target = target; }
         @Override protected void beforeHookedMethod(MethodHookParam param) {
             if (Boolean.TRUE.equals(KN_REPLAY.get())) return;
             Object[] prev = CURRENT_KN.get();
             Object[] a = param.args;
+            java.lang.reflect.Method m = target != null ? target
+                    : (param.method instanceof java.lang.reflect.Method ? (java.lang.reflect.Method) param.method : null);
             CURRENT_KN.set(new Object[]{ param.thisObject,
                     a != null && a.length > 0 ? a[0] : null,
-                    a != null && a.length > 1 ? a[1] : null });
+                    a != null && a.length > 1 ? a[1] : null,
+                    m });
             KN_SLOT_BACKUP.set(prev);
         }
         @Override protected void afterHookedMethod(MethodHookParam param) {
@@ -1169,7 +1219,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
                                         if (MSG2CH.size() > 4000) MSG2CH.clear();
                                     }
                                     CURRENT_KN.remove();
-                                    if (knLearnPending) learnKnMethodFromStack();   // 栈上认领重放方法
+                                    if (knLearnPending) confirmKnFromSlot(kn);
                                     int ck = READ_LOG_COUNT.incrementAndGet();
                                     if (ck <= 200) alog("Kn截获 ch=" + ch + " +" + origIds.size()
                                             + " (累计" + KN_STATE.get(ch).pendingIds.size() + ")");

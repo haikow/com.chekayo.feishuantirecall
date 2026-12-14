@@ -33,6 +33,15 @@ public final class ArchiveMigrationRegressionTest {
         if (!ok) throw new AssertionError(label);
     }
 
+    static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        File[] children = f.listFiles();
+        if (children != null) {
+            for (File c : children) deleteTree(c);
+        }
+        f.delete();
+    }
+
     static File newTempDir(String prefix) {
         File dir = new File("build/archive-regression-" + prefix + "-" + System.nanoTime());
         if (!dir.mkdirs() && !dir.isDirectory()) {
@@ -148,7 +157,8 @@ public final class ArchiveMigrationRegressionTest {
                             && new File(hashDir, "resigned_latest.json").isFile(),
                     "legacy source files preserved untouched");
         } finally {
-            RecallBehaviorTest.deleteTree(files);
+            deleteTree(
+                    files);
         }
     }
 
@@ -225,7 +235,8 @@ public final class ArchiveMigrationRegressionTest {
             check(!profiles.has("209") && !profiles.has("210"),
                     "mismatched object key and member id rejected");
         } finally {
-            RecallBehaviorTest.deleteTree(files);
+            deleteTree(
+                    files);
         }
     }
 
@@ -273,7 +284,8 @@ public final class ArchiveMigrationRegressionTest {
         } finally {
             Config.diaglog = prevDiag;
             Diag.clear();
-            RecallBehaviorTest.deleteTree(files);
+            deleteTree(
+                    files);
         }
     }
 
@@ -362,7 +374,8 @@ public final class ArchiveMigrationRegressionTest {
                             && "302".equals(events.getJSONObject(0).optString("member_id")),
                     "subsequent real live false->true transition still fires resignation reminder");
         } finally {
-            RecallBehaviorTest.deleteTree(files);
+            deleteTree(
+                    files);
         }
     }
 
@@ -392,7 +405,8 @@ public final class ArchiveMigrationRegressionTest {
                             && profiles.has("402") && profiles.has("403"),
                     "standalone app remote candidates require roster membership or verified resignation proof");
         } finally {
-            RecallBehaviorTest.deleteTree(files);
+            deleteTree(
+                    files);
         }
     }
 
@@ -532,7 +546,7 @@ public final class ArchiveMigrationRegressionTest {
             activePassportApi = null;
             Config.diaglog = prevDiag;
             Diag.clear();
-            RecallBehaviorTest.deleteTree(diagDir);
+            deleteTree(diagDir);
         }
     }
 
@@ -579,7 +593,440 @@ public final class ArchiveMigrationRegressionTest {
             check(restored && ((Integer) importedField.get(resumedRun)).intValue() == 8,
                     "checkpoint restore preserves prior legacy_merged (3) + earlyMigrated delta (5) = 8");
         } finally {
-            RecallBehaviorTest.deleteTree(files);
+            deleteTree(
+                    files);
+        }
+    }
+
+    static void multiAccountHistoricalAggregationScopeSwitchingAndReplicaSync() throws Exception {
+        File hostFiles = newTempDir("multi-host");
+        File moduleFiles = newTempDir("multi-module");
+        try {
+            String prevAccount = "610001";
+            String prevTenant = "910001";
+            String curAccount = "620002";
+            String curTenant = "920002";
+            String thirdAccount = "630003";
+            String thirdTenant = "930003";
+            String extTenant = "940004";
+
+            // 1. Pre-1.8.2 global resign_tracker: tenantless resigned_all (as written by 1.8.14 mergeInto) + profiles
+            File globalDir = new File(hostFiles, "resign_tracker");
+            writeText(new File(globalDir, "resigned_all.json"), new JSONObject()
+                    .put("5001", new JSONObject().put("id", "5001").put("name", "早期无租户前同事").put("update_time", "1690000000"))
+                    .put("5002", new JSONObject().put("id", "5002").put("name", "前同事甲").put("update_time", "1700000000"))
+                    .toString(1));
+            writeText(new File(globalDir, "profiles.json"), new JSONObject()
+                    .put("5002", new JSONObject().put("id", "5002").put("name", "前同事甲")
+                            .put("tenant_id", prevTenant).put("company", "示例甲科技")
+                            .put("department", "研发一部").put("is_home", true).put("is_resigned", false)
+                            .put("bulk_at", 1695000000000L))
+                    .toString(1));
+
+            // 2. Former employer MD5 account directory (user can no longer log back into former enterprise)
+            File prevAccDir = new File(hostFiles, "accounts/" + findMd5DirName(prevAccount) + "/resign_tracker");
+            writeText(new File(prevAccDir, "profiles.json"), new JSONObject()
+                    .put("5002", new JSONObject().put("id", "5002").put("name", "前同事甲")
+                            .put("tenant_id", prevTenant).put("company", "示例甲科技")
+                            .put("department", "研发一部").put("email", "member.a@example.test").put("is_home", true)
+                            .put("chatter_type", 1).put("bulk_at", 1701000000000L))
+                    // 5003: same tenant_id, missing individual company field -> should infer "示例甲科技"
+                    .put("5003", new JSONObject().put("id", "5003").put("name", "前同事乙")
+                            .put("tenant_id", prevTenant).put("position", "后端工程师").put("is_home", true)
+                            .put("is_resigned", true).put("chatter_type", 1).put("roster_at", 1702000000000L))
+                    .put("5004", new JSONObject().put("id", "5004").put("name", "在职同事丙")
+                            .put("tenant_id", prevTenant).put("company", "示例甲科技")
+                            .put("is_home", true).put("is_resigned", false).put("chatter_type", 1))
+                    // 5005: bot must never appear in resigned list
+                    .put("5005", new JSONObject().put("id", "5005").put("name", "通知机器人")
+                            .put("tenant_id", prevTenant).put("chatter_type", 2).put("is_resigned", true))
+                    // 5006: external partner contact who resigned
+                    .put("5006", new JSONObject().put("id", "5006").put("name", "外部协作联系人")
+                            .put("tenant_id", extTenant).put("company", "外部合作企业")
+                            .put("is_home", false).put("is_resigned", true).put("chatter_type", 1))
+                    .toString(1));
+            writeText(new File(prevAccDir, "resigned_latest.json"), new JSONArray()
+                    .put(new JSONObject().put("id", "5007").put("name", "仅快照离职丁")
+                            .put("tenant_id", prevTenant).put("update_time", 1703000000L).put("is_frozen", true))
+                    .toString(1));
+
+            // 3. Special legacy dirs seen on real installations: unknown & vc_static_cache
+            writeText(new File(hostFiles, "accounts/unknown/resign_tracker/resigned_all.json"), new JSONObject()
+                    .put("5008", new JSONObject().put("id", "5008").put("name", "未归属历史离职戊").put("update_time", 1689000000L))
+                    .toString(1));
+            writeText(new File(hostFiles, "accounts/vc_static_cache/resign_tracker/profiles.json"), new JSONObject()
+                    .put("5009", new JSONObject().put("id", "5009").put("name", "缓存捕获联系人").put("department", "技术支持"))
+                    .toString(1));
+
+            // 4. Another archive_v2 historical login bucket
+            ArchiveScope thirdScope = new ArchiveScope("com.ss.android.lark", thirdAccount, thirdTenant, 5L);
+            ArchiveScopeStore.ensure(hostFiles, thirdScope);
+            writeText(new File(thirdScope.directory(hostFiles), "profiles.json"), new JSONObject()
+                    .put("5010", new JSONObject().put("id", "5010").put("name", "历史账号离职己")
+                            .put("tenant_id", thirdTenant).put("company", "示例丙信息")
+                            .put("is_home", true).put("is_resigned", true).put("chatter_type", 1)
+                            .put("resigned_at", 1710000000L))
+                    .toString(1));
+            ResignedArchive.update(new File(thirdScope.directory(hostFiles), "profiles.json"),
+                    ArchiveScopeStore.read(new File(thirdScope.directory(hostFiles), "profiles.json")));
+
+            // 5. Current active archive_v2 scope
+            ArchiveScope currentScope = new ArchiveScope("com.ss.android.lark", curAccount, curTenant, 10L);
+            ArchiveScopeStore.ensure(hostFiles, currentScope);
+            writeText(new File(currentScope.directory(hostFiles), "profiles.json"), new JSONObject()
+                    .put("6001", new JSONObject().put("id", "6001").put("name", "当前企业离职庚")
+                            .put("tenant_id", curTenant).put("company", "示例乙网络")
+                            .put("department", "产品部").put("is_home", true).put("is_resigned", true)
+                            .put("chatter_type", 1).put("api_at", 1720000000000L).put("resigned_at", 1719000000L))
+                    .put("6002", new JSONObject().put("id", "6002").put("name", "当前企业在职辛")
+                            .put("tenant_id", curTenant).put("company", "示例乙网络")
+                            .put("is_home", true).put("is_resigned", false).put("chatter_type", 1)
+                            .put("api_at", 1720000000000L))
+                    // Simulate unverified tenantless fallback import of 5002 into currentScope:
+                    // scanner must still preserve 5002's real verified prevTenant from prevAccDir!
+                    .put("5002", new JSONObject().put("id", "5002").put("name", "前同事甲")
+                            .put("tenant_id", curTenant).put("is_resigned", true)
+                            .put("legacy_was_resigned", true).put("legacy_imported_at", 1720000001000L))
+                    .toString(1));
+            ResignedArchive.update(new File(currentScope.directory(hostFiles), "profiles.json"),
+                    ArchiveScopeStore.read(new File(currentScope.directory(hostFiles), "profiles.json")));
+
+            String curProfilesBefore = Config.read(new File(currentScope.directory(hostFiles), "profiles.json"));
+
+            // A) Default SCOPE_ALL returns ALL historical + current resigned colleagues (excluding bot 5005)
+            // Expected resigned IDs: 5001, 5002, 5003, 5006, 5007, 5008, 5010, 6001 -> 8 unique people
+            HistoricalArchiveScanner.ScopedData allData =
+                    HistoricalArchiveScanner.load(hostFiles, currentScope, HistoricalArchiveScanner.SCOPE_ALL);
+            check(allData.resigned.length() == 8 && allData.totalResignedCount == 8,
+                    "SCOPE_ALL aggregates all 8 historical + current resigned colleagues: got " + allData.resigned.length());
+            check(!allData.resigned.has("5005"),
+                    "bot (chatter_type=2) excluded from aggregated resigned list");
+            check(prevTenant.equals(allData.profiles.getJSONObject("5002").optString("tenant_id"))
+                            && prevTenant.equals(allData.resigned.getJSONObject("5002").optString("tenant_id"))
+                            && "member.a@example.test".equals(allData.profiles.getJSONObject("5002").optString("email"))
+                            && allData.profiles.getJSONObject("5002").optBoolean("is_resigned", false),
+                    "real captured tenant_id wins over unverified legacy fallback and pre-resignation profile is marked resigned");
+            check("示例甲科技".equals(allData.resigned.getJSONObject("5003").optString("company"))
+                            && "示例甲科技".equals(allData.resigned.getJSONObject("5007").optString("company")),
+                    "dominant company name inferred and backfilled onto same-tenant resigned entries");
+            check(allData.profiles.has("5001") && allData.profiles.has("5007") && allData.profiles.has("5008"),
+                    "resigned-only legacy records synthesized into allProfiles so 全员档案->离职 matches 离职名单");
+
+            // B) SCOPE_CURRENT stays strictly isolated to currentScope and scanner never mutates disk or events
+            HistoricalArchiveScanner.ScopedData curData =
+                    HistoricalArchiveScanner.load(hostFiles, currentScope, HistoricalArchiveScanner.SCOPE_CURRENT);
+            check(curData.resigned.has("6001") && !curData.resigned.has("5001")
+                            && !curData.resigned.has("5003") && !curData.resigned.has("5007")
+                            && !curData.resigned.has("5008") && !curData.resigned.has("5010"),
+                    "SCOPE_CURRENT strictly isolates current login directory without leaking other buckets");
+            check(curProfilesBefore.equals(Config.read(new File(currentScope.directory(hostFiles), "profiles.json")))
+                            && EmploymentEvents.pending(currentScope.directory(hostFiles)).isEmpty(),
+                    "read-only historical aggregation never mutates current scope files or triggers EmploymentEvents");
+
+            // C) Scope switching by former enterprise, historical v2 account, and other_tenants
+            HistoricalArchiveScanner.ScopedData prevCompanyData =
+                    HistoricalArchiveScanner.load(hostFiles, currentScope, HistoricalArchiveScanner.PREFIX_TENANT + prevTenant);
+            check(prevCompanyData.resigned.length() == 3
+                            && prevCompanyData.resigned.has("5002")
+                            && prevCompanyData.resigned.has("5003")
+                            && prevCompanyData.resigned.has("5007")
+                            && prevCompanyData.title.contains("示例甲科技"),
+                    "switching to former company tenant filters strictly its 3 resigned colleagues with company title");
+
+            HistoricalArchiveScanner.ScopedData thirdV2Data =
+                    HistoricalArchiveScanner.load(hostFiles, currentScope, HistoricalArchiveScanner.PREFIX_V2 + thirdScope.key());
+            check(thirdV2Data.resigned.length() == 1 && thirdV2Data.resigned.has("5010"),
+                    "switching to historical archive_v2 bucket returns strictly that account/tenant's archive");
+
+            HistoricalArchiveScanner.ScopedData otherData =
+                    HistoricalArchiveScanner.load(hostFiles, currentScope, HistoricalArchiveScanner.SCOPE_OTHER_TENANTS);
+            check(otherData.resigned.length() == 3
+                            && otherData.resigned.has("5001")
+                            && otherData.resigned.has("5006")
+                            && otherData.resigned.has("5008"),
+                    "other_tenants bucket preserves external contacts and tenantless pre-1.8.2 records without loss");
+
+            // D) Cross-process sync to standalone desktop module app (ArchiveReplicaStore + DataMigration)
+            writeText(new File(moduleFiles, "resign_tracker/resigned_all.json"), new JSONObject()
+                    .put("5099", new JSONObject().put("id", "5099").put("name", "模块本地旧副本离职").put("update_time", 1680000000L))
+                    .toString(1));
+            ArchiveScopeStore.activate(moduleFiles, currentScope.source, currentScope, currentScope.revision);
+            ArchiveReplicaStore.save(moduleFiles, currentScope, "profiles.json",
+                    Config.read(new File(currentScope.directory(hostFiles), "profiles.json")).getBytes("UTF-8"));
+            ArchiveReplicaStore.save(moduleFiles, currentScope, "resigned_all.json",
+                    Config.read(new File(currentScope.directory(hostFiles), "resigned_all.json")).getBytes("UTF-8"));
+
+            HistoricalArchiveScanner.HostExport export =
+                    HistoricalArchiveScanner.exportForHostSync(hostFiles, currentScope);
+            ArchiveReplicaStore.save(moduleFiles, currentScope,
+                    HistoricalArchiveScanner.SNAPSHOT_RESIGNED, export.resignedBytes);
+            ArchiveReplicaStore.save(moduleFiles, currentScope,
+                    HistoricalArchiveScanner.SNAPSHOT_PROFILES, export.profilesBytes);
+
+            HistoricalArchiveScanner.ScopedData moduleAll =
+                    HistoricalArchiveScanner.load(moduleFiles, currentScope, HistoricalArchiveScanner.SCOPE_ALL);
+            HistoricalArchiveScanner.ScopedData moduleCur =
+                    HistoricalArchiveScanner.load(moduleFiles, currentScope, HistoricalArchiveScanner.SCOPE_CURRENT);
+            HistoricalArchiveScanner.ScopedData moduleLoggedOut =
+                    HistoricalArchiveScanner.load(moduleFiles, null, HistoricalArchiveScanner.SCOPE_ALL);
+            check(moduleAll.resigned.length() == 9 && moduleAll.resigned.has("5099") && moduleAll.resigned.has("5003"),
+                    "standalone module app merges synced host history_snapshot + local legacy module replica (8 + 1 = 9)");
+            check(!moduleCur.resigned.has("5099") && !moduleCur.resigned.has("5003"),
+                    "standalone module app SCOPE_CURRENT stays unpolluted by history_snapshot");
+            check(moduleLoggedOut.resigned.length() == 9 && moduleLoggedOut.currentResignedCount == -1,
+                    "standalone module app and customized Feishu without active Passport still display all historical records");
+            check("120 人（当前账号 15 人）".equals(HistoricalArchiveScanner.formatCountSubtitle(120, 15))
+                            && "15 人".equals(HistoricalArchiveScanner.formatCountSubtitle(15, 15))
+                            && "120 人".equals(HistoricalArchiveScanner.formatCountSubtitle(120, -1)),
+                    "Settings records subtitle clearly shows total + current account breakdown");
+            check(DataMigration.allowed("archive_v2/com.ss.android.lark/history_snapshot/history_resigned.json")
+                            && DataMigration.allowed("archive_v2/com.ss.android.lark/history_snapshot/history_profiles.json")
+                            && !DataMigration.collect(moduleFiles).isEmpty(),
+                    "DataMigration backup/restore whitelist includes synced history_snapshot files");
+        } finally {
+            deleteTree(hostFiles);
+            deleteTree(moduleFiles);
+        }
+    }
+
+    public interface DummyKnCallback {}
+
+    public static final class RepackagedKnService {
+        // Simulates R8 repackaging parameter 0 (JSONObject in org.json.*, outside com.chekayo.feishuantirecall.*)
+        public void sendReadA(JSONObject packet, DummyKnCallback cb) {}
+        public void sendReadB(JSONArray otherPacket, DummyKnCallback cb) {}
+        public void ignoredJavaString(String text, DummyKnCallback cb) {}
+    }
+
+    static void issue16WhiteLabelAntiReadManifestOpenProfileAndContributors() throws Exception {
+        // 1. Android 11+ package visibility for customized/white-label Feishu packages (Issue #16 Unknown authority)
+        String manifest = Config.read(new File("app/src/main/AndroidManifest.xml"));
+        check(manifest.contains("android:forceQueryable=\"true\""),
+                "AndroidManifest declares android:forceQueryable=true so customized Feishu can resolve ConfigProvider");
+
+        // 2. Issue #16 anti-read reply replay: R8-repackaged discoverKn fallback + direct Method slot confirmation
+        //    (does NOT rely on StackTraceElement class names, which LSPlant / libxposed API 102 rewrites!)
+        List<Method> discovered = AntiRecall.discoverKn(RepackagedKnService.class, DummyKnCallback.class);
+        check(discovered.size() == 2,
+                "discoverKn falls back to non-java.* repackaged request types when same-package hits are 0: got "
+                        + discovered.size());
+
+        Method prevKnMethod = AntiRecall.knMethod;
+        boolean prevLearnPending = AntiRecall.knLearnPending;
+        boolean prevKnReady = AntiRecall.KN_READY;
+        List<Method> prevCandidates = AntiRecall.knCandidates;
+        try {
+            Method targetSend = RepackagedKnService.class.getDeclaredMethod(
+                    "sendReadA", JSONObject.class, DummyKnCallback.class);
+            AntiRecall.knMethod = null;
+            AntiRecall.knCandidates = discovered;
+            AntiRecall.knLearnPending = true;
+            AntiRecall.KN_READY = true;
+            // Call confirmKnFromSlot from this test stack (RepackagedKnService is NOT on the call stack,
+            // reproducing LSPlant synthetic backup frames where learnKnMethodFromStack() alone would fail!)
+            AntiRecall.confirmKnFromSlot(new Object[]{ new RepackagedKnService(), new JSONObject(), null, targetSend });
+            check(targetSend.equals(AntiRecall.knMethod) && !AntiRecall.knLearnPending && AntiRecall.KN_READY,
+                    "confirmKnFromSlot deterministically binds knMethod from slot[3] without matching stack frames");
+        } finally {
+            AntiRecall.knMethod = prevKnMethod;
+            AntiRecall.knLearnPending = prevLearnPending;
+            AntiRecall.KN_READY = prevKnReady;
+            AntiRecall.knCandidates = prevCandidates;
+        }
+
+        // 3. Past/current colleague profile card UID resolution & cross-process open-profile token auth
+        check("5002".equals(HistoricalArchiveScanner.resolveProfileCardUid(" 5002 ", null, null))
+                        && "5007".equals(HistoricalArchiveScanner.resolveProfileCardUid(
+                                "name:前同事", new JSONObject().put("id", "5007"), null))
+                        && "5008".equals(HistoricalArchiveScanner.resolveProfileCardUid(
+                                "", null, new JSONObject().put("id", "5008")))
+                        && "".equals(HistoricalArchiveScanner.resolveProfileCardUid("name:无ID条目", null, null)),
+                "resolveProfileCardUid extracts valid numeric UID across direct keys, profile records, and resigned entries");
+
+        String token = ProfileCardSyncHelper.stageOpenProfileRequest("com.enterprise.customlark", "5002");
+        check(!token.isEmpty(), "stageOpenProfileRequest issues one-time token for valid numeric UID");
+        check("".equals(ProfileCardSyncHelper.consumeOpenProfileRequest("com.other.pkg", token)),
+                "wrong host package cannot consume staged open-profile token");
+        String token2 = ProfileCardSyncHelper.stageOpenProfileRequest("com.enterprise.customlark", "5003");
+        check("5003".equals(ProfileCardSyncHelper.consumeOpenProfileRequest("com.enterprise.customlark", token2))
+                        && "".equals(ProfileCardSyncHelper.consumeOpenProfileRequest("com.enterprise.customlark", token2)),
+                "authorized host consumes open-profile token exactly once");
+        String tokenCold = ProfileCardSyncHelper.stageOpenProfileRequest("com.enterprise.customlark", "5007");
+        check(!tokenCold.isEmpty()
+                        && "5007".equals(ProfileCardSyncHelper.consumeOpenProfileRequest("com.enterprise.customlark", "")),
+                "cold-started host consumes pending open-profile request cleanly");
+
+        // 4. Contributor acknowledgment check
+        String settingsSrc = Config.read(new File("app/src/main/java/com/chekayo/feishuantirecall/SettingsPanel.java"));
+        String readme = Config.read(new File("README.md"));
+        check(settingsSrc.contains("\"a251231\"") && readme.contains("[@a251231](https://github.com/a251231)"),
+                "today's merged contributor @a251231 is credited in both SettingsPanel and README");
+    }
+
+    public static final class FakePbChatter {
+        public final String id;
+        public final String name;
+        public final String tenant_id;
+        public final String type;
+        public final Boolean is_resigned;
+        public final Boolean is_frozen;
+        public final Long update_time;
+        FakePbChatter(String id, String name, String tenantId, String type,
+                      boolean resigned, boolean frozen, long updateTime) {
+            this.id = id;
+            this.name = name;
+            this.tenant_id = tenantId;
+            this.type = type;
+            this.is_resigned = Boolean.valueOf(resigned);
+            this.is_frozen = Boolean.valueOf(frozen);
+            this.update_time = Long.valueOf(updateTime);
+        }
+    }
+
+    public static final class FakePbUserInfo {
+        public final String user_id;
+        public final String user_name;
+        public final String tenant_id;
+        public final String tenant_name;
+        public final Boolean is_resigned;
+        public final Boolean is_frozen;
+        FakePbUserInfo(String uid, String name, String tenantId, String tenantName,
+                       boolean resigned, boolean frozen) {
+            this.user_id = uid;
+            this.user_name = name;
+            this.tenant_id = tenantId;
+            this.tenant_name = tenantName;
+            this.is_resigned = Boolean.valueOf(resigned);
+            this.is_frozen = Boolean.valueOf(frozen);
+        }
+    }
+
+    public static final class FakePbUserProfileResponse {
+        public final FakePbUserInfo user_info;
+        public final List<Object> field_orders = Collections.emptyList();
+        FakePbUserProfileResponse(FakePbUserInfo info) { this.user_info = info; }
+    }
+
+    static void profileCardResignationSyncUpdatesCurrentAndFormerColleagues() throws Exception {
+        File files = newTempDir("profile-card-resign");
+        try {
+            // 1. UI badge detection & clean department scraping (no "备注" / "加载失败" tail pollution)
+            check(ProfileCardSyncHelper.isResignedBadgeText("已离职")
+                            && ProfileCardSyncHelper.isResignedBadgeText("（已离职）")
+                            && ProfileCardSyncHelper.isResignedBadgeText("Resigned")
+                            && ProfileCardSyncHelper.isResignedBadgeText("Account deactivated")
+                            && !ProfileCardSyncHelper.isResignedBadgeText("离职交接组"),
+                    "isResignedBadgeText accurately matches resigned badges without false-matching department names");
+
+            JSONObject uiActive = ProfileCardSyncHelper.parseUiTexts(
+                    Arrays.asList("张三", "部门", "平台研发", "基础架构", "备注", "加载失败，请稍后重试"),
+                    "7101", "");
+            check(uiActive != null
+                            && "平台研发 / 基础架构".equals(uiActive.optString("department"))
+                            && !uiActive.optBoolean("is_resigned", false),
+                    "parseUiTexts stops department concatenation at chrome remarks/load-error labels");
+
+            // Resigned profile card where Feishu wiped all detail labels, leaving only name + 已离职 + 消息
+            JSONObject uiResigned = ProfileCardSyncHelper.parseUiTexts(
+                    Arrays.asList("同事甲", "已离职", "消息"),
+                    "7101", "");
+            check(uiResigned != null
+                            && uiResigned.optBoolean("is_resigned", false)
+                            && "离职".equals(uiResigned.optString("employment_status"))
+                            && "7101".equals(uiResigned.optString("id"))
+                            && "同事甲".equals(uiResigned.optString("name")),
+                    "parseUiTexts captures resigned state even when Feishu cleared all department/email detail fields");
+
+            String prevAcc = "610009";
+            String prevTenant = "910009";
+            String curAcc = "620009";
+            String curTenant = "920009";
+            ArchiveScope curScope = new ArchiveScope("com.ss.android.lark", curAcc, curTenant, 1L);
+            ArchiveScopeStore.ensure(files, curScope);
+
+            // 2. Current-enterprise colleague 7101 previously saved as active, later viewed on profile card as resigned
+            writeText(new File(curScope.directory(files), "profiles.json"), new JSONObject()
+                    .put("7101", new JSONObject()
+                            .put("id", "7101")
+                            .put("name", "同事甲")
+                            .put("tenant_id", curTenant)
+                            .put("company", "示例乙网络")
+                            .put("department", "平台研发部")
+                            .put("email", "c7101@example.test")
+                            .put("position", "高级工程师")
+                            .put("is_home", true)
+                            .put("is_resigned", false)
+                            .put("chatter_type", 1))
+                    .toString(1));
+
+            boolean updatedCur = ProfileCardSyncHelper.persistCapturedRecord(
+                    files, curScope, "7101", "7101", "同事甲", uiResigned, false);
+            HistoricalArchiveScanner.ScopedData afterCurCard =
+                    HistoricalArchiveScanner.load(files, curScope, HistoricalArchiveScanner.SCOPE_CURRENT);
+            check(updatedCur && afterCurCard.resigned.has("7101")
+                            && "平台研发部".equals(afterCurCard.profiles.getJSONObject("7101").optString("department"))
+                            && "c7101@example.test".equals(afterCurCard.profiles.getJSONObject("7101").optString("email"))
+                            && "高级工程师".equals(afterCurCard.profiles.getJSONObject("7101").optString("position")),
+                    "re-opening current colleague's profile card after resignation syncs resigned list and preserves archived details");
+
+            // 3. Former-enterprise colleague 7102 (in historical MD5 dir, active when last seen) -> viewed via profile card
+            File prevDir = new File(files, "accounts/" + findMd5DirName(prevAcc) + "/resign_tracker");
+            writeText(new File(prevDir, "profiles.json"), new JSONObject()
+                    .put("7102", new JSONObject()
+                            .put("id", "7102")
+                            .put("name", "前同事乙")
+                            .put("tenant_id", prevTenant)
+                            .put("company", "示例甲科技")
+                            .put("department", "核心架构部")
+                            .put("position", "架构师")
+                            .put("is_home", true)
+                            .put("is_resigned", false)
+                            .put("chatter_type", 1))
+                    .put("7103", new JSONObject()
+                            .put("id", "7103")
+                            .put("name", "前同事丙")
+                            .put("tenant_id", prevTenant)
+                            .put("company", "示例甲科技")
+                            .put("is_home", true)
+                            .put("is_resigned", true)
+                            .put("chatter_type", 1))
+                    .put("7104", new JSONObject()
+                            .put("id", "7104")
+                            .put("name", "前同事丁")
+                            .put("tenant_id", prevTenant)
+                            .put("company", "示例甲科技")
+                            .put("is_home", true)
+                            .put("is_resigned", true)
+                            .put("chatter_type", 1))
+                    .toString(1));
+
+            // Simulate MGET_CHATTERS / GetUserProfileResponse returning is_resigned=true for 7102
+            JSONObject fromChatter = ProfileCardSyncHelper.parseChatterObject(
+                    "7102", new FakePbChatter("7102", "前同事乙", prevTenant, "1", true, true, 1726000000L));
+            JSONObject fromProfileResp = ProfileCardSyncHelper.parseUserProfileResponseObject(
+                    "7102", new FakePbUserProfileResponse(
+                            new FakePbUserInfo("7102", "前同事乙", prevTenant, "示例甲科技", true, true)));
+            check(fromChatter != null && fromChatter.optBoolean("is_resigned", false)
+                            && fromProfileResp != null && fromProfileResp.optBoolean("is_resigned", false)
+                            && "示例甲科技".equals(fromProfileResp.optString("company")),
+                    "parseChatterObject and parseUserProfileResponseObject extract server resignation & company");
+
+            boolean updatedFormer = ProfileCardSyncHelper.persistCapturedRecord(
+                    files, curScope, "7102", "7102", "前同事乙", fromChatter, true);
+            HistoricalArchiveScanner.ScopedData allAfterFormer =
+                    HistoricalArchiveScanner.load(files, curScope, HistoricalArchiveScanner.SCOPE_ALL);
+            HistoricalArchiveScanner.ScopedData curAfterFormer =
+                    HistoricalArchiveScanner.load(files, curScope, HistoricalArchiveScanner.SCOPE_CURRENT);
+            check(updatedFormer
+                            && allAfterFormer.resigned.has("7102")
+                            && "核心架构部".equals(allAfterFormer.profiles.getJSONObject("7102").optString("department"))
+                            && "架构师".equals(allAfterFormer.profiles.getJSONObject("7102").optString("position"))
+                            && 1726000000L == allAfterFormer.resigned.getJSONObject("7102").optLong("resigned_at")
+                            && !curAfterFormer.resigned.has("7102")
+                            && !curAfterFormer.profiles.has("7102"),
+                    "re-opening former-company colleague's profile card updates global/former resigned list without polluting current scope");
+        } finally {
+            deleteTree(files);
         }
     }
 
@@ -591,6 +1038,9 @@ public final class ArchiveMigrationRegressionTest {
         remoteLegacyCandidatesRequireLiveOrLocalProof();
         passportReadOwnerFallbacksTornReadAndDiagnostics();
         collectorCheckpointPreservesEarlyMigrationCount();
+        multiAccountHistoricalAggregationScopeSwitchingAndReplicaSync();
+        issue16WhiteLabelAntiReadManifestOpenProfileAndContributors();
+        profileCardResignationSyncUpdatesCurrentAndFormerColleagues();
         System.out.println("PASS: " + checks + " archive migration regression checks");
     }
 }

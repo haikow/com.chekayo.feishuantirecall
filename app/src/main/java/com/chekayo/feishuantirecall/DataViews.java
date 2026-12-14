@@ -69,12 +69,15 @@ final class DataViews {
 
     static volatile boolean updateCheckedThisSession = false;
 
+    private static final String VERSION_JSON_NAME =
+            ModuleBuild.VERSION.endsWith("-api102") ? "version-api102.json" : "version.json";
+
     static final String[] UPDATE_MIRRORS = {
-        "https://ghproxy.net/https://raw.githubusercontent.com/haikow/com.chekayo.feishuantirecall/main/version.json",
-        "https://gh-proxy.com/raw.githubusercontent.com/haikow/com.chekayo.feishuantirecall/main/version.json",
-        "https://cdn.jsdelivr.net/gh/haikow/com.chekayo.feishuantirecall@main/version.json",
-        "https://fastly.jsdelivr.net/gh/haikow/com.chekayo.feishuantirecall@main/version.json",
-        "https://raw.githubusercontent.com/haikow/com.chekayo.feishuantirecall/main/version.json"
+        "https://ghproxy.net/https://raw.githubusercontent.com/haikow/com.chekayo.feishuantirecall/main/" + VERSION_JSON_NAME,
+        "https://gh-proxy.com/raw.githubusercontent.com/haikow/com.chekayo.feishuantirecall/main/" + VERSION_JSON_NAME,
+        "https://cdn.jsdelivr.net/gh/haikow/com.chekayo.feishuantirecall@main/" + VERSION_JSON_NAME,
+        "https://fastly.jsdelivr.net/gh/haikow/com.chekayo.feishuantirecall@main/" + VERSION_JSON_NAME,
+        "https://raw.githubusercontent.com/haikow/com.chekayo.feishuantirecall/main/" + VERSION_JSON_NAME
     };
 
     private static int dialogListHeight(Context ctx) {
@@ -874,27 +877,95 @@ final class DataViews {
         }
     }
 
+    private interface ScopeSelectionListener {
+        void onSelected(String scopeId);
+    }
+
+    private static TextView createScopeSelectorBar(Context ctx, String text) {
+        TextView bar = new TextView(ctx);
+        bar.setText(text);
+        bar.setTextSize(13);
+        bar.setTextColor(Ui.ACCENT);
+        bar.setTypeface(null, android.graphics.Typeface.BOLD);
+        bar.setSingleLine(true);
+        bar.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        int hPad = Ui.dp(ctx, 12);
+        int vPad = Ui.dp(ctx, 9);
+        bar.setPadding(hPad, vPad, hPad, vPad);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(Ui.dp(ctx, 10));
+        bg.setColor(Ui.isNight(ctx) ? 0xFF1F2B40 : 0xFFEFF5FF);
+        bg.setStroke(Math.max(1, Ui.dp(ctx, 1)), Ui.isNight(ctx) ? 0x553B82F6 : 0x333B82F6);
+        bar.setBackground(bg);
+        return bar;
+    }
+
+    private static void showScopePickerDialog(final Context ctx,
+                                              final String currentScopeId,
+                                              final List<HistoricalArchiveScanner.ScopeOption> options,
+                                              final boolean forResigned,
+                                              final ScopeSelectionListener listener) {
+        if (options == null || options.isEmpty()) return;
+        final String[] labels = new String[options.size()];
+        int checked = 0;
+        for (int i = 0; i < options.size(); i++) {
+            HistoricalArchiveScanner.ScopeOption opt = options.get(i);
+            int cnt = forResigned ? opt.resignedCount : opt.profileCount;
+            labels[i] = opt.title + "（" + cnt + " 人）";
+            if (opt.id.equals(currentScopeId)) checked = i;
+        }
+        Ui.showDialog(new AlertDialog.Builder(ctx)
+                .setTitle(forResigned ? "切换离职名单查看范围" : "切换全员档案查看范围")
+                .setSingleChoiceItems(labels, checked, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        d.dismiss();
+                        if (which >= 0 && which < options.size() && listener != null) {
+                            listener.onSelected(options.get(which).id);
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null));
+    }
+
+    private static String firstNonEmptyField(JSONObject a, JSONObject b, String key) {
+        if (a != null) {
+            String va = a.optString(key, "");
+            if (!va.isEmpty()) return va;
+        }
+        if (b != null) {
+            String vb = b.optString(key, "");
+            if (!vb.isEmpty()) return vb;
+        }
+        return "";
+    }
+
     private static final class ResignedLoadResult {
         final String revision;
+        final String scopeId;
+        final String shortLabel;
+        final String title;
+        final List<HistoricalArchiveScanner.ScopeOption> options;
         final List<ResignedRow> rows;
-        ResignedLoadResult(String revision, List<ResignedRow> rows) {
+        ResignedLoadResult(String revision, String scopeId, String shortLabel, String title,
+                           List<HistoricalArchiveScanner.ScopeOption> options, List<ResignedRow> rows) {
             this.revision = revision;
+            this.scopeId = scopeId;
+            this.shortLabel = shortLabel;
+            this.title = title;
+            this.options = options;
             this.rows = rows;
         }
     }
 
-    private static ResignedLoadResult loadResignedInBackground(String previousRevision) throws Exception {
-        File rf = archiveFile("resigned_all.json");
-        File pf = archiveFile("profiles.json");
-        String scopeKey = ArchiveRuntime.key(Config.appContextForSync());
-        String nextRevision = scopeKey + "|" + archiveRevision(rf) + "|" + archiveRevision(pf);
-        if (previousRevision != null && previousRevision.equals(nextRevision)) {
+    private static ResignedLoadResult loadResignedInBackground(Context ctx, String requestedScopeId,
+                                                               String previousRevision) throws Exception {
+        HistoricalArchiveScanner.ScopedData scoped = HistoricalArchiveScanner.load(ctx, requestedScopeId);
+        if (previousRevision != null && previousRevision.equals(scoped.revision)) {
             return null;
         }
-        JSONObject profiles = pf.exists() ? new JSONObject(Config.read(pf)) : new JSONObject();
-        final JSONObject resigned = ResignedArchive.combine(
-                rf.exists() ? new JSONObject(Config.read(rf)) : new JSONObject(),
-                profiles, System.currentTimeMillis());
+        final JSONObject profiles = scoped.profiles;
+        final JSONObject resigned = scoped.resigned;
         List<String> ids = new ArrayList<String>();
         Iterator<String> it = resigned.keys();
         while (it.hasNext()) ids.add(it.next());
@@ -904,7 +975,8 @@ final class DataViews {
                         optLong(resigned.optJSONObject(a), "update_time"));
                 long ub = optLong(resigned.optJSONObject(b), "resigned_at",
                         optLong(resigned.optJSONObject(b), "update_time"));
-                return Long.compare(ub, ua);
+                int cmp = Long.compare(normalizeEpochSec(ub), normalizeEpochSec(ua));
+                return cmp != 0 ? cmp : a.compareTo(b);
             }
         });
         List<ResignedRow> rows = new ArrayList<ResignedRow>(ids.size());
@@ -912,39 +984,56 @@ final class DataViews {
             String uid = ids.get(i);
             JSONObject r = resigned.optJSONObject(uid);
             JSONObject pr = profiles.optJSONObject(uid);
-            String name = r != null ? r.optString("name", uid) : uid;
-            StringBuilder hay = new StringBuilder(name).append(' ').append(uid);
-            if (r != null) hay.append(' ').append(r.optString("en_us_name", ""));
-            if (pr != null) {
-                hay.append(' ').append(pr.optString("department", ""))
-                        .append(' ').append(pr.optString("email", ""))
-                        .append(' ').append(pr.optString("employee_id", ""))
-                        .append(' ').append(pr.optString("position", ""))
-                        .append(' ').append(pr.optString("leader", ""));
-            }
+            String name = firstNonEmptyField(r, pr, "name");
+            if (name.isEmpty()) name = uid;
+            String enName = firstNonEmptyField(r, pr, "en_us_name");
+            String company = firstNonEmptyField(pr, r, "company");
+            String dept = firstNonEmptyField(pr, r, "department");
+            String email = firstNonEmptyField(pr, r, "email");
+            String empId = firstNonEmptyField(pr, r, "employee_id");
+            String pos = firstNonEmptyField(pr, r, "position");
+            String phone = firstNonEmptyField(pr, r, "phone");
+            String leader = firstNonEmptyField(pr, r, "leader");
+            String tenantId = firstNonEmptyField(pr, r, "tenant_id");
+
+            StringBuilder hay = new StringBuilder(name).append(' ').append(uid)
+                    .append(' ').append(enName)
+                    .append(' ').append(company)
+                    .append(' ').append(dept)
+                    .append(' ').append(email)
+                    .append(' ').append(empId)
+                    .append(' ').append(pos)
+                    .append(' ').append(phone)
+                    .append(' ').append(leader)
+                    .append(' ').append(tenantId);
+
             long rt = normalizeEpochSec(optLong(r, "resigned_at", optLong(r, "update_time")));
             StringBuilder sb = new StringBuilder();
             sb.append(name);
             if (rt > 0) sb.append("   · 离职时间 ").append(fmtDate(rt));
-            if (r != null && r.optBoolean("is_frozen", false)) sb.append(" · 已冻结");
-            if (pr != null) {
-                add(sb, "部门", pr.optString("department", ""));
-                add(sb, "邮箱", pr.optString("email", ""));
-                add(sb, "工号", pr.optString("employee_id", ""));
-                add(sb, "职务", pr.optString("position", ""));
-                add(sb, "手机", pr.optString("phone", ""));
-                add(sb, "上级", pr.optString("leader", ""));
-            } else {
-                sb.append("\n  （通讯录资料接口尚未返回详情）");
+            if ((r != null && r.optBoolean("is_frozen", false))
+                    || (pr != null && pr.optBoolean("is_frozen", false))) {
+                sb.append(" · 已冻结");
+            }
+            add(sb, "公司", company);
+            add(sb, "部门", dept);
+            add(sb, "邮箱", email);
+            add(sb, "工号", empId);
+            add(sb, "职务", pos);
+            add(sb, "手机", phone);
+            add(sb, "上级", leader);
+            if (dept.isEmpty() && email.isEmpty() && empId.isEmpty()
+                    && pos.isEmpty() && phone.isEmpty() && leader.isEmpty()) {
+                sb.append("\n  （仅保留历史离职名单，无详细通讯录资料）");
             }
             rows.add(new ResignedRow(uid, sb.toString(),
                     hay.toString().toLowerCase(Locale.ROOT), pr, r));
         }
-        if (!scopeKey.equals(ArchiveRuntime.key(Config.appContextForSync()))) return null;
-        return new ResignedLoadResult(nextRevision, rows);
+        return new ResignedLoadResult(scoped.revision, scoped.scopeId, scoped.shortLabel,
+                scoped.title, scoped.options, rows);
     }
 
-    /** 富列表: 离职名单 join 资料档案, 异步加载 + ListView 复用 + 防抖搜索；点击看详情。 */
+    /** 富列表: 离职名单 join 资料档案（默认展示全部账号及过往存档，可切换范围），异步加载 + 防抖搜索。 */
     static void showResignedList(final Context ctx) {
         try {
             ArchiveSync.requestRefresh(ctx);
@@ -954,7 +1043,13 @@ final class DataViews {
             int p = Ui.dp(ctx, 12);
             rootv.setPadding(p, p, p, Ui.dp(ctx, 6));
 
-            final EditText search = createSearchInput(ctx, "搜索 姓名/部门/邮箱/工号/职务");
+            final TextView scopeBar = createScopeSelectorBar(ctx, "查看范围：全部账号（含历史）  ▾ 切换");
+            LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            sblp.bottomMargin = Ui.dp(ctx, 8);
+            rootv.addView(scopeBar, sblp);
+
+            final EditText search = createSearchInput(ctx, "搜索 姓名/公司/部门/邮箱/工号/职务");
             rootv.addView(search, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -977,9 +1072,12 @@ final class DataViews {
                     .setPositiveButton("关闭", null));
 
             final List<ResignedRow> allRows = new ArrayList<ResignedRow>();
+            final List<HistoricalArchiveScanner.ScopeOption> scopeOptions =
+                    new ArrayList<HistoricalArchiveScanner.ScopeOption>();
+            final String[] selectedScopeId = { HistoricalArchiveScanner.SCOPE_ALL };
             final boolean[] loaded = { false };
             final String[] revision = { null };
-            final String[] visibleScope = { ArchiveRuntime.key(ctx) };
+            final String[] visibleRuntimeScope = { ArchiveRuntime.key(ctx) };
             final AtomicBoolean busy = new AtomicBoolean(false);
 
             final Runnable applyFilter = new Runnable() {
@@ -998,7 +1096,7 @@ final class DataViews {
                     }
                     adapter.setItems(filtered);
                     if (filtered.isEmpty()) {
-                        status.setText(allRows.isEmpty() ? "暂无离职记录" : "无匹配结果");
+                        status.setText(allRows.isEmpty() ? "当前所选范围暂无离职记录" : "无匹配结果");
                         status.setVisibility(View.VISIBLE);
                         listView.setVisibility(View.GONE);
                     } else {
@@ -1011,30 +1109,40 @@ final class DataViews {
             final Runnable triggerLoad = new Runnable() {
                 @Override public void run() {
                     if (!dialog.isShowing()) return;
-                    String activeScope = ArchiveRuntime.key(ctx);
-                    if (!activeScope.equals(visibleScope[0])) {
-                        visibleScope[0] = activeScope; revision[0] = null; loaded[0] = false;
-                        allRows.clear(); adapter.setItems(Collections.<ResignedRow>emptyList());
-                        listView.setVisibility(View.GONE); status.setVisibility(View.VISIBLE);
-                        status.setText("账号或企业已切换，正在读取当前档案…");
+                    String activeRuntimeScope = ArchiveRuntime.key(ctx);
+                    if (!activeRuntimeScope.equals(visibleRuntimeScope[0])) {
+                        visibleRuntimeScope[0] = activeRuntimeScope;
+                        revision[0] = null;
+                        if (HistoricalArchiveScanner.SCOPE_CURRENT.equals(selectedScopeId[0])) {
+                            loaded[0] = false;
+                            allRows.clear();
+                            adapter.setItems(Collections.<ResignedRow>emptyList());
+                            listView.setVisibility(View.GONE);
+                            status.setVisibility(View.VISIBLE);
+                            status.setText("账号或企业已切换，正在读取当前档案…");
+                        }
                     }
-                    final String requestedScope = activeScope;
+                    final String reqViewScope = selectedScopeId[0];
                     if (!busy.compareAndSet(false, true)) return;
                     final String prevRev = revision[0];
                     IO.execute(new Runnable() {
                         @Override public void run() {
                             try {
-                                final ResignedLoadResult res = loadResignedInBackground(prevRev);
+                                final ResignedLoadResult res = loadResignedInBackground(ctx, reqViewScope, prevRev);
                                 if (res != null) {
                                     MAIN.post(new Runnable() {
                                         @Override public void run() {
                                             if (!dialog.isShowing()) return;
-                                            if (!requestedScope.equals(ArchiveRuntime.key(ctx))) return;
+                                            if (!reqViewScope.equals(selectedScopeId[0])) return;
+                                            selectedScopeId[0] = res.scopeId;
                                             revision[0] = res.revision;
+                                            scopeOptions.clear();
+                                            scopeOptions.addAll(res.options);
                                             allRows.clear();
                                             allRows.addAll(res.rows);
                                             loaded[0] = true;
-                                            dialog.setTitle("离职名单（" + allRows.size() + " 人）· " + AccountPaths.label(ctx));
+                                            dialog.setTitle("离职名单（" + allRows.size() + " 人）");
+                                            scopeBar.setText("查看范围：" + res.shortLabel + "（" + allRows.size() + " 人）  ▾ 切换");
                                             applyFilter.run();
                                         }
                                     });
@@ -1055,6 +1163,26 @@ final class DataViews {
                 }
             };
 
+            scopeBar.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    showScopePickerDialog(ctx, selectedScopeId[0], scopeOptions, true,
+                            new ScopeSelectionListener() {
+                                @Override public void onSelected(String scopeId) {
+                                    if (scopeId.equals(selectedScopeId[0])) return;
+                                    selectedScopeId[0] = scopeId;
+                                    revision[0] = null;
+                                    loaded[0] = false;
+                                    allRows.clear();
+                                    adapter.setItems(Collections.<ResignedRow>emptyList());
+                                    listView.setVisibility(View.GONE);
+                                    status.setVisibility(View.VISIBLE);
+                                    status.setText("正在切换查看范围…");
+                                    triggerLoad.run();
+                                }
+                            });
+                }
+            });
+
             search.addTextChangedListener(new TextWatcher() {
                 @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
                 @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
@@ -1066,10 +1194,14 @@ final class DataViews {
 
             listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
                 @Override public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
-                    if (!visibleScope[0].equals(ArchiveRuntime.key(ctx))) { triggerLoad.run(); return; }
+                    boolean strictCurrent = HistoricalArchiveScanner.SCOPE_CURRENT.equals(selectedScopeId[0]);
+                    if (strictCurrent && !visibleRuntimeScope[0].equals(ArchiveRuntime.key(ctx))) {
+                        triggerLoad.run();
+                        return;
+                    }
                     ResignedRow item = adapter.getItem(position);
                     if (item != null) {
-                        showProfileDetail(ctx, item.uid, item.profile, item.resignedEntry);
+                        showProfileDetail(ctx, item.uid, item.profile, item.resignedEntry, strictCurrent);
                     }
                 }
             });
@@ -1080,12 +1212,13 @@ final class DataViews {
                         Toast.makeText(ctx, "请先开启「离职同事统计」", Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    if (ArchiveRuntime.current(ctx) == null) {
-                        Toast.makeText(ctx, "当前账号或企业尚未确认，请确认已登录并重启飞书", Toast.LENGTH_LONG).show();
-                        return;
-                    }
                     ArchiveSync.requestRefresh(ctx);
-                    Toast.makeText(ctx, "已请求刷新离职名单", Toast.LENGTH_SHORT).show();
+                    revision[0] = null;
+                    if (ArchiveRuntime.current(ctx) == null) {
+                        Toast.makeText(ctx, "已重新扫描历史存档（当前未确认登录账号，无法在线刷新组织）", Toast.LENGTH_LONG).show();
+                    } else {
+                        Toast.makeText(ctx, "已请求刷新当前组织并重扫历史存档", Toast.LENGTH_SHORT).show();
+                    }
                     triggerLoad.run();
                 }
             });
@@ -1145,17 +1278,20 @@ final class DataViews {
     /** 同事详情弹窗：展示所有已归档字段 + 复制全部；飞书进程内额外提供「打开飞书资料页」。 */
     static void showProfileDetail(final Context ctx, final String uid,
                                   JSONObject pr, JSONObject resignedEntry) {
+        showProfileDetail(ctx, uid, pr, resignedEntry, false);
+    }
+
+    static void showProfileDetail(final Context ctx, final String uid,
+                                  JSONObject pr, JSONObject resignedEntry,
+                                  final boolean watchCurrentScopeOnly) {
         final String detailScope = ArchiveRuntime.key(ctx);
-        String name = "";
-        if (pr != null) name = pr.optString("name", "");
-        if (isEmpty(name) && resignedEntry != null) name = resignedEntry.optString("name", "");
+        String name = firstNonEmptyField(pr, resignedEntry, "name");
         if (isEmpty(name)) name = uid != null ? uid : "";
 
-        String enName = "";
-        if (pr != null) enName = pr.optString("en_us_name", "");
-        if (isEmpty(enName) && resignedEntry != null) enName = resignedEntry.optString("en_us_name", "");
+        String enName = firstNonEmptyField(pr, resignedEntry, "en_us_name");
 
-        boolean isResigned = pr != null && pr.has("is_resigned") ? pr.optBoolean("is_resigned", false) : resignedEntry != null;
+        boolean isResigned = resignedEntry != null
+                || (pr != null && (pr.optBoolean("is_resigned", false) || pr.optBoolean("legacy_was_resigned", false)));
         boolean isFrozen = (resignedEntry != null && resignedEntry.optBoolean("is_frozen", false))
                 || (pr != null && pr.optBoolean("is_frozen", false));
         String status;
@@ -1173,18 +1309,22 @@ final class DataViews {
         sb.append("\n状态：").append(status);
         if (pr != null && pr.optLong("legacy_imported_at") > 0) {
             sb.append("\n资料来源：旧版档案迁入");
-            sb.append(pr.optLong("basic_verified_at") > 0 ? "（基础信息已接口核验）" : "（保留历史记录，基础状态尚未重新核验）");
+            sb.append(pr.optLong("basic_verified_at") > 0 ? "（基础信息已接口核验）" : "（保留历史记录）");
         }
 
+        appendDetailField(sb, "公司", firstNonEmptyField(pr, resignedEntry, "company"));
+        appendDetailField(sb, "部门", firstNonEmptyField(pr, resignedEntry, "department"));
+        appendDetailField(sb, "职务", firstNonEmptyField(pr, resignedEntry, "position"));
+        appendDetailField(sb, "工号", firstNonEmptyField(pr, resignedEntry, "employee_id"));
+        appendDetailField(sb, "邮箱", firstNonEmptyField(pr, resignedEntry, "email"));
+        appendDetailField(sb, "手机", firstNonEmptyField(pr, resignedEntry, "phone"));
+        appendDetailField(sb, "上级", firstNonEmptyField(pr, resignedEntry, "leader"));
         if (pr != null) {
-            appendDetailField(sb, "公司", pr.optString("company", ""));
-            appendDetailField(sb, "部门", pr.optString("department", ""));
-            appendDetailField(sb, "职务", pr.optString("position", ""));
-            appendDetailField(sb, "工号", pr.optString("employee_id", ""));
-            appendDetailField(sb, "邮箱", pr.optString("email", ""));
-            appendDetailField(sb, "手机", pr.optString("phone", ""));
-            appendDetailField(sb, "上级", pr.optString("leader", ""));
             appendDetailField(sb, "群昵称", pr.optString("nickname", ""));
+        }
+        String tenantId = firstNonEmptyField(pr, resignedEntry, "tenant_id");
+        if (!isEmpty(tenantId) && !"1".equals(tenantId)) {
+            appendDetailField(sb, "企业 ID", tenantId);
         }
         appendDetailField(sb, "UID", uid);
 
@@ -1193,19 +1333,45 @@ final class DataViews {
         if (ut <= 0 && pr != null) ut = optLong(pr, "resigned_at", optLong(pr, "update_time"));
         ut = normalizeEpochSec(ut);
         if (isResigned && ut > 0) sb.append("\n离职时间：").append(fmtDate(ut));
-        if (pr == null) sb.append("\n\n（通讯录资料接口尚未返回详情）");
+        if (pr == null) sb.append("\n\n（仅保留历史离职名单，无详细通讯录资料）");
 
         final String detailText = sb.toString();
+        final String cardUid = resolveProfileCardUid(uid, pr, resignedEntry);
+
+        LinearLayout contentBox = new LinearLayout(ctx);
+        contentBox.setOrientation(LinearLayout.VERTICAL);
+        int p = Ui.dp(ctx, 16);
+        contentBox.setPadding(p, p, p, p);
+
         TextView tv = new TextView(ctx);
         tv.setText(detailText);
         tv.setTextSize(14);
         tv.setLineSpacing(0f, 1.25f);
         tv.setTextColor(Ui.titleColor(ctx));
         tv.setTextIsSelectable(true);
-        int p = Ui.dp(ctx, 16);
-        tv.setPadding(p, p, p, p);
+        contentBox.addView(tv);
+
+        final AlertDialog[] dialogHolder = new AlertDialog[1];
+        if (!cardUid.isEmpty()) {
+            TextView openCardBtn = createScopeSelectorBar(ctx, "打开飞书资料卡  →");
+            openCardBtn.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            btnLp.topMargin = Ui.dp(ctx, 14);
+            contentBox.addView(openCardBtn, btnLp);
+            openCardBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (watchCurrentScopeOnly && !detailScope.equals(ArchiveRuntime.key(ctx))) return;
+                    if (dialogHolder[0] != null && Config.MODULE_PKG.equals(ctx.getPackageName())) {
+                        dialogHolder[0].dismiss();
+                    }
+                    openProfileCard(ctx, cardUid);
+                }
+            });
+        }
+
         ScrollView sv = new ScrollView(ctx);
-        sv.addView(tv);
+        sv.addView(contentBox);
 
         AlertDialog.Builder builder = new AlertDialog.Builder(ctx)
                 .setTitle(name)
@@ -1213,7 +1379,6 @@ final class DataViews {
                 .setPositiveButton("复制全部", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
                         try {
-                            if (!detailScope.equals(ArchiveRuntime.key(ctx))) return;
                             android.content.ClipboardManager cm = (android.content.ClipboardManager)
                                     ctx.getSystemService(Context.CLIPBOARD_SERVICE);
                             cm.setPrimaryClip(android.content.ClipData.newPlainText("FeishuKit_profile", detailText));
@@ -1224,25 +1389,34 @@ final class DataViews {
                     }
                 })
                 .setNegativeButton("关闭", null);
-        if (!Config.MODULE_PKG.equals(ctx.getPackageName()) && !isEmpty(uid)) {
-            builder.setNeutralButton("打开飞书资料页", new DialogInterface.OnClickListener() {
+        if (!cardUid.isEmpty()) {
+            builder.setNeutralButton("打开资料卡", new DialogInterface.OnClickListener() {
                 @Override public void onClick(DialogInterface d, int w) {
-                    if (detailScope.equals(ArchiveRuntime.key(ctx))) openChat(ctx, uid);
+                    if (!watchCurrentScopeOnly || detailScope.equals(ArchiveRuntime.key(ctx))) {
+                        openProfileCard(ctx, cardUid);
+                    }
                 }
             });
         }
         final AlertDialog detailDialog = Ui.showDialog(builder);
-        final Runnable scopeWatch = new Runnable() {
-            public void run() {
-                if (!detailDialog.isShowing()) return;
-                if (!detailScope.equals(ArchiveRuntime.key(ctx))) { detailDialog.dismiss(); return; }
-                MAIN.postDelayed(this, 500);
-            }
-        };
-        detailDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-            public void onDismiss(DialogInterface ignored) { MAIN.removeCallbacks(scopeWatch); }
-        });
-        MAIN.post(scopeWatch);
+        dialogHolder[0] = detailDialog;
+        if (watchCurrentScopeOnly) {
+            final Runnable scopeWatch = new Runnable() {
+                public void run() {
+                    if (!detailDialog.isShowing()) return;
+                    if (!detailScope.equals(ArchiveRuntime.key(ctx))) { detailDialog.dismiss(); return; }
+                    MAIN.postDelayed(this, 500);
+                }
+            };
+            detailDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+                public void onDismiss(DialogInterface ignored) { MAIN.removeCallbacks(scopeWatch); }
+            });
+            MAIN.post(scopeWatch);
+        }
+    }
+
+    static String resolveProfileCardUid(String uid, JSONObject pr, JSONObject resignedEntry) {
+        return HistoricalArchiveScanner.resolveProfileCardUid(uid, pr, resignedEntry);
     }
 
     private static void appendDetailField(StringBuilder sb, String label, String value) {
@@ -1250,18 +1424,77 @@ final class DataViews {
     }
 
     /**
-     * 按 uid 打开该同事资料页(app 内同 uid 可启动非导出 Activity; 页面带「消息」按钮一点进聊天,
-     * 且会触发 ProfileCapture 再归档一次)。intent key = param_key_user_id(逆向所得)。
+     * 打开同事飞书资料卡（飞书进程内直接拉起 UserProfileActivityV3/V4；
+     * 桌面模块进程经鉴权一次性令牌通知目标飞书宿主并切到前台打开资料卡）。
+     */
+    static void openProfileCard(Context ctx, String uid) {
+        if (ctx == null || !ProfileBulk.isValidNumericUid(uid)) return;
+        if (!Config.MODULE_PKG.equals(ctx.getPackageName())) {
+            openChat(ctx, uid);
+            return;
+        }
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            String targetHost = null;
+            Intent launchIntent = null;
+            ArchiveScope cur = ArchiveRuntime.current(ctx);
+            if (cur != null && !Config.MODULE_PKG.equals(cur.source)) {
+                Intent cand = pm.getLaunchIntentForPackage(cur.source);
+                if (cand != null) {
+                    targetHost = cur.source;
+                    launchIntent = cand;
+                }
+            }
+            if (targetHost == null) {
+                for (String pkg : Config.knownHostPackages()) {
+                    Intent cand = pm.getLaunchIntentForPackage(pkg);
+                    if (cand != null) {
+                        targetHost = pkg;
+                        launchIntent = cand;
+                        break;
+                    }
+                }
+            }
+            if (targetHost == null || launchIntent == null) {
+                Toast.makeText(ctx, "未检测到已安装的飞书客户端", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String token = ConfigProvider.stageOpenProfileRequest(targetHost, uid);
+            Intent req = new Intent(ArchiveSync.ACTION_OPEN_PROFILE);
+            req.setPackage(targetHost);
+            req.putExtra("token", token);
+            ctx.sendBroadcast(req);
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            ctx.startActivity(launchIntent);
+        } catch (Throwable t) {
+            Toast.makeText(ctx, "打开飞书资料卡失败: " + t.getClass().getSimpleName(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /**
+     * 按 uid 在当前飞书宿主进程内打开该同事资料页（兼容飞书 8.x V4 与 7.x V3，以及国内版/国际版/白标定制版包名）。
      */
     static void openChat(Context ctx, String uid) {
+        if (ctx == null || !ProfileBulk.isValidNumericUid(uid)) return;
+        String hostPkg = !Config.MODULE_PKG.equals(ctx.getPackageName()) ? ctx.getPackageName() : PKG;
         try {
-            Intent i = new Intent();
-            i.setClassName(PKG, "com.ss.android.lark.profile.func.v3.userprofile.UserProfileActivityV3");
-            i.putExtra("param_key_user_id", uid);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(i);
-        } catch (Throwable t) {
-            android.util.Log.w("FeishuKit", "open profile fail " + t);
+            Intent v4 = new Intent("com.ss.android.lark.action.userprofileactivityv4");
+            v4.setClassName(hostPkg, "com.ss.android.lark.profile.func.v3.userprofile.UserProfileActivityV4");
+            v4.putExtra("param_key_user_id", uid);
+            v4.putExtra("user_id", uid);
+            v4.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(v4);
+            return;
+        } catch (Throwable v4Err) {
+            try {
+                Intent v3 = new Intent();
+                v3.setClassName(hostPkg, "com.ss.android.lark.profile.func.v3.userprofile.UserProfileActivityV3");
+                v3.putExtra("param_key_user_id", uid);
+                v3.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(v3);
+            } catch (Throwable v3Err) {
+                android.util.Log.w("FeishuKit", "open profile fail " + v4Err);
+            }
         }
     }
 
@@ -1332,19 +1565,10 @@ final class DataViews {
         return 4;
     }
 
-    /** 全员档案人数（仅统计合法 UID 条目，排除历史并发脏键）。 */
+    /** 全员档案人数（默认统计全量多账号去重后的合法 UID 条目）。 */
     static int profilesCount() {
         try {
-            File f = archiveFile("profiles.json");
-            if (!f.exists()) return 0;
-            JSONObject all = new JSONObject(Config.read(f));
-            int count = 0;
-            Iterator<String> it = all.keys();
-            while (it.hasNext()) {
-                String k = it.next();
-                if (ProfileBulk.isValidStoredKey(k) && all.optJSONObject(k) != null) count++;
-            }
-            return count;
+            return HistoricalArchiveScanner.load((Context) null, HistoricalArchiveScanner.SCOPE_ALL).totalProfileCount;
         } catch (Throwable t) { return -1; }
     }
 
@@ -1410,11 +1634,23 @@ final class DataViews {
     }
 
     private static final class ProfilesLoadResult {
-        String scopeKey;
-        int rosterCount = -1;
+        final String revision;
+        final String scopeId;
+        final String shortLabel;
+        final String title;
+        final int rosterCount;
+        final List<HistoricalArchiveScanner.ScopeOption> options;
         final List<ProfileRow> rows;
         final int nEmp, nRes, nExt, nBot;
-        ProfilesLoadResult(List<ProfileRow> rows, int nEmp, int nRes, int nExt, int nBot) {
+        ProfilesLoadResult(String revision, String scopeId, String shortLabel, String title,
+                           int rosterCount, List<HistoricalArchiveScanner.ScopeOption> options,
+                           List<ProfileRow> rows, int nEmp, int nRes, int nExt, int nBot) {
+            this.revision = revision;
+            this.scopeId = scopeId;
+            this.shortLabel = shortLabel;
+            this.title = title;
+            this.rosterCount = rosterCount;
+            this.options = options;
             this.rows = rows;
             this.nEmp = nEmp;
             this.nRes = nRes;
@@ -1423,22 +1659,26 @@ final class DataViews {
         }
     }
 
-    private static ProfilesLoadResult loadProfilesInBackground() throws Exception {
-        String scopeKey = ArchiveRuntime.key(Config.appContextForSync());
-        File pf = archiveFile("profiles.json");
-        final JSONObject profiles = pf.exists() ? new JSONObject(Config.read(pf)) : new JSONObject();
-        // 自动自愈清洗历史脏键（如旧版并发写盘拼串导致的超长 hex 伪 UID）
-        int cleaned = ProfileBulk.pruneCorruptedEntries(profiles);
-        if (cleaned > 0 && pf.isFile()) {
-            try {
-                synchronized (Config.PROFILES_LOCK) {
-                    JSONObject disk = pf.length() > 0 ? new JSONObject(Config.read(pf)) : new JSONObject();
-                    if (ProfileBulk.pruneCorruptedEntries(disk) > 0) {
-                        ProfileBulk.writeAtomic(pf, disk.toString(1));
+    private static ProfilesLoadResult loadProfilesInBackground(Context ctx, String requestedScopeId,
+                                                               String previousRevision) throws Exception {
+        if (HistoricalArchiveScanner.SCOPE_CURRENT.equals(requestedScopeId)) {
+            File pf = archiveFile("profiles.json");
+            if (pf.isFile() && pf.length() > 0) {
+                try {
+                    synchronized (Config.PROFILES_LOCK) {
+                        JSONObject disk = new JSONObject(Config.read(pf));
+                        if (ProfileBulk.pruneCorruptedEntries(disk) > 0) {
+                            ProfileBulk.writeAtomic(pf, disk.toString(1));
+                        }
                     }
-                }
-            } catch (Throwable ignored) { }
+                } catch (Throwable ignored) { }
+            }
         }
+        HistoricalArchiveScanner.ScopedData scoped = HistoricalArchiveScanner.load(ctx, requestedScopeId);
+        if (previousRevision != null && previousRevision.equals(scoped.revision)) {
+            return null;
+        }
+        final JSONObject profiles = scoped.profiles;
         List<String> ids = new ArrayList<String>();
         Iterator<String> it = profiles.keys();
         while (it.hasNext()) {
@@ -1450,6 +1690,10 @@ final class DataViews {
                 JSONObject pa = profiles.optJSONObject(a), pb = profiles.optJSONObject(b);
                 int ra = kindRank(classifyProfile(pa)), rb = kindRank(classifyProfile(pb));
                 if (ra != rb) return ra - rb;
+                String ca = pa != null ? pa.optString("company", "") : "";
+                String cb = pb != null ? pb.optString("company", "") : "";
+                int cc = ca.compareTo(cb);
+                if (cc != 0) return cc;
                 String da = pa != null ? pa.optString("department", "") : "";
                 String db = pb != null ? pb.optString("department", "") : "";
                 int c = da.compareTo(db);
@@ -1474,19 +1718,22 @@ final class DataViews {
             String name = pr.optString("name", uid);
             String company = pr.optString("company", "");
             StringBuilder hay = new StringBuilder(name).append(' ').append(uid)
+                    .append(' ').append(pr.optString("en_us_name", ""))
                     .append(' ').append(pr.optString("department", ""))
                     .append(' ').append(pr.optString("email", ""))
                     .append(' ').append(pr.optString("employee_id", ""))
                     .append(' ').append(pr.optString("position", ""))
                     .append(' ').append(pr.optString("leader", ""))
                     .append(' ').append(pr.optString("phone", ""))
-                    .append(' ').append(company);
+                    .append(' ').append(company)
+                    .append(' ').append(pr.optString("tenant_id", ""));
 
             StringBuilder sb = new StringBuilder();
             sb.append(kindIcon(kind)).append(' ').append(name);
             sb.append("  · ").append(kindLabel(kind));
             if (KIND_RESIGNED.equals(kind)) {
                 if (pr.optBoolean("is_frozen", false)) sb.append(" · 已冻结");
+                if (company.length() > 0) add(sb, "公司", company);
                 add(sb, "部门", pr.optString("department", ""));
                 add(sb, "职务", pr.optString("position", ""));
                 add(sb, "邮箱", pr.optString("email", ""));
@@ -1506,16 +1753,12 @@ final class DataViews {
             rows.add(new ProfileRow(uid, kind, sb.toString(),
                     hay.toString().toLowerCase(Locale.ROOT), pr));
         }
-        ProfilesLoadResult result = new ProfilesLoadResult(rows, nEmp, nRes, nExt, nBot);
-        result.scopeKey = scopeKey;
-        try {
-            File tree = new File(pf.getParentFile(), "organization_tree.json");
-            if (tree.isFile()) result.rosterCount = new JSONObject(Config.read(tree)).optInt("member_count", -1);
-        } catch (Exception ignored) { }
-        return result;
+        return new ProfilesLoadResult(scoped.revision, scoped.scopeId, scoped.shortLabel,
+                scoped.title, scoped.rosterCount, scoped.options,
+                rows, nEmp, nRes, nExt, nBot);
     }
 
-    /** 全员档案：顶部页签 + 异步加载 + ListView 复用 + 防抖搜索。 */
+    /** 全员档案：顶部页签 + 范围切换 + 异步加载 + ListView 复用 + 防抖搜索。 */
     static void showAllProfiles(final Context ctx) {
         try {
             final LinearLayout root = new LinearLayout(ctx);
@@ -1554,17 +1797,22 @@ final class DataViews {
             topBar.addView(next);
             root.addView(topBar, new LinearLayout.LayoutParams(-1, -2));
 
+            final TextView scopeBar = createScopeSelectorBar(ctx, "查看范围：全部账号（含历史）  ▾ 切换");
+            LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            sblp.topMargin = Ui.dp(ctx, 4);
+            sblp.bottomMargin = Ui.dp(ctx, 4);
+            root.addView(scopeBar, sblp);
+
             final TextView hint = new TextView(ctx);
             hint.setText(AccountPaths.label(ctx)
-                    + "\n归类：优先按飞书真实成员类型区分同事与机器人；离职/外部单独页签。\n"
-                    + "档案与消息按飞书账号隔离，切换账号后各看各的。\n"
-                    + "点击顶部页签或 ‹ › 切换分类，上下滑动列表。");
+                    + "\n默认聚合本机全部账号及历史存档；点击上方范围条可切换仅看当前账号或指定企业。");
             hint.setTextSize(11);
             hint.setTextColor(Ui.subColor(ctx));
             hint.setPadding(Ui.dp(ctx, 4), Ui.dp(ctx, 2), Ui.dp(ctx, 4), Ui.dp(ctx, 6));
             root.addView(hint);
 
-            final EditText search = createSearchInput(ctx, "搜索 姓名/部门/邮箱/工号/职务");
+            final EditText search = createSearchInput(ctx, "搜索 姓名/公司/部门/邮箱/工号/职务");
             root.addView(search, new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             final TextView status = createStatusView(ctx, "正在读取…");
@@ -1578,6 +1826,10 @@ final class DataViews {
             listView.setAdapter(adapter);
 
             final List<ProfileRow> allRows = new ArrayList<ProfileRow>();
+            final List<HistoricalArchiveScanner.ScopeOption> scopeOptions =
+                    new ArrayList<HistoricalArchiveScanner.ScopeOption>();
+            final String[] selectedScopeId = { HistoricalArchiveScanner.SCOPE_ALL };
+            final String[] revision = { null };
             final boolean[] loaded = { false };
 
             final AlertDialog dialog = Ui.showDialog(new AlertDialog.Builder(ctx)
@@ -1605,7 +1857,7 @@ final class DataViews {
                     }
                     adapter.setItems(filtered);
                     if (filtered.isEmpty()) {
-                        status.setText(allRows.isEmpty() ? "暂无档案数据" : "无匹配结果");
+                        status.setText(allRows.isEmpty() ? "当前所选范围暂无档案数据" : "无匹配结果");
                         status.setVisibility(View.VISIBLE);
                         listView.setVisibility(View.GONE);
                     } else {
@@ -1668,13 +1920,14 @@ final class DataViews {
                 }
             });
 
-            final String[] visibleScope = { ArchiveRuntime.key(ctx) };
+            final String[] visibleRuntimeScope = { ArchiveRuntime.key(ctx) };
             listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
                 @Override public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
-                    if (!visibleScope[0].equals(ArchiveRuntime.key(ctx))) return;
+                    boolean strictCurrent = HistoricalArchiveScanner.SCOPE_CURRENT.equals(selectedScopeId[0]);
+                    if (strictCurrent && !visibleRuntimeScope[0].equals(ArchiveRuntime.key(ctx))) return;
                     ProfileRow item = adapter.getItem(position);
                     if (item != null) {
-                        showProfileDetail(ctx, item.uid, item.profile, null);
+                        showProfileDetail(ctx, item.uid, item.profile, null, strictCurrent);
                     }
                 }
             });
@@ -1684,41 +1937,88 @@ final class DataViews {
                 @Override public void run() {
                     if (!dialog.isShowing()) return;
                     String active = ArchiveRuntime.key(ctx);
-                    if (!active.equals(visibleScope[0])) {
-                        visibleScope[0] = active; loaded[0] = false; allRows.clear();
-                        adapter.setItems(Collections.<ProfileRow>emptyList());
-                        listView.setVisibility(View.GONE); status.setVisibility(View.VISIBLE);
-                        status.setText("账号或企业已切换，正在读取当前档案…");
-                        hint.setText(AccountPaths.label(ctx) + "\n新范围没有数据时显示空档案，点击刷新当前组织。");
+                    if (!active.equals(visibleRuntimeScope[0])) {
+                        visibleRuntimeScope[0] = active;
+                        revision[0] = null;
+                        if (HistoricalArchiveScanner.SCOPE_CURRENT.equals(selectedScopeId[0])) {
+                            loaded[0] = false;
+                            allRows.clear();
+                            adapter.setItems(Collections.<ProfileRow>emptyList());
+                            listView.setVisibility(View.GONE);
+                            status.setVisibility(View.VISIBLE);
+                            status.setText("账号或企业已切换，正在读取当前档案…");
+                        }
                     }
+                    final String reqViewScope = selectedScopeId[0];
+                    final String prevRev = revision[0];
                     if (!loadBusy.compareAndSet(false, true)) return;
                     IO.execute(new Runnable() {
                         @Override public void run() {
                             try {
-                                final ProfilesLoadResult res = loadProfilesInBackground();
-                                MAIN.post(new Runnable() {
-                                    @Override public void run() {
-                                        if (!dialog.isShowing() || !res.scopeKey.equals(ArchiveRuntime.key(ctx))) return;
-                                        allRows.clear(); allRows.addAll(res.rows); loaded[0] = true;
-                                        dialog.setTitle("全员档案（" + allRows.size() + "）");
-                                        hint.setText(AccountPaths.label(ctx) + (res.rosterCount >= 0
-                                                ? "\n当前组织 " + res.rosterCount + " 人；累计档案 " + allRows.size() + " 人（含历史离职）。"
-                                                : "\n当前账号、企业独立保存，点击成员查看详情。"));
-                                        tabViews[0].setText("同事 " + res.nEmp); tabViews[1].setText("离职 " + res.nRes);
-                                        tabViews[2].setText("外部 " + res.nExt); tabViews[3].setText("机器人 " + res.nBot);
-                                        applyFilter.run();
-                                    }
-                                });
+                                final ProfilesLoadResult res = loadProfilesInBackground(ctx, reqViewScope, prevRev);
+                                if (res != null) {
+                                    MAIN.post(new Runnable() {
+                                        @Override public void run() {
+                                            if (!dialog.isShowing() || !reqViewScope.equals(selectedScopeId[0])) return;
+                                            selectedScopeId[0] = res.scopeId;
+                                            revision[0] = res.revision;
+                                            scopeOptions.clear();
+                                            scopeOptions.addAll(res.options);
+                                            allRows.clear();
+                                            allRows.addAll(res.rows);
+                                            loaded[0] = true;
+                                            dialog.setTitle("全员档案（" + allRows.size() + "）");
+                                            scopeBar.setText("查看范围：" + res.shortLabel + "（" + allRows.size() + " 人）  ▾ 切换");
+                                            if (HistoricalArchiveScanner.SCOPE_CURRENT.equals(res.scopeId)) {
+                                                hint.setText(AccountPaths.label(ctx) + (res.rosterCount >= 0
+                                                        ? "\n当前组织 " + res.rosterCount + " 人；当前账号累计档案 " + allRows.size() + " 人。"
+                                                        : "\n当前账号、企业独立采集保存，点击成员查看详情。"));
+                                            } else {
+                                                hint.setText(res.title + "\n当前登录采集仍按账号与企业严格隔离；此处仅做只读汇总展示。");
+                                            }
+                                            tabViews[0].setText("同事 " + res.nEmp);
+                                            tabViews[1].setText("离职 " + res.nRes);
+                                            tabViews[2].setText("外部 " + res.nExt);
+                                            tabViews[3].setText("机器人 " + res.nBot);
+                                            applyFilter.run();
+                                        }
+                                    });
+                                }
                             } catch (Throwable ignored) {
                                 MAIN.post(new Runnable() { public void run() {
-                                    if (dialog.isShowing()) { allRows.clear(); adapter.setItems(Collections.<ProfileRow>emptyList());
-                                        status.setText("当前范围读取失败，请刷新重试"); status.setVisibility(View.VISIBLE); }
+                                    if (dialog.isShowing() && !loaded[0]) {
+                                        allRows.clear();
+                                        adapter.setItems(Collections.<ProfileRow>emptyList());
+                                        status.setText("档案读取失败，请刷新重试");
+                                        status.setVisibility(View.VISIBLE);
+                                    }
                                 } });
                             } finally { loadBusy.set(false); }
                         }
                     });
                 }
             };
+
+            scopeBar.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    showScopePickerDialog(ctx, selectedScopeId[0], scopeOptions, false,
+                            new ScopeSelectionListener() {
+                                @Override public void onSelected(String scopeId) {
+                                    if (scopeId.equals(selectedScopeId[0])) return;
+                                    selectedScopeId[0] = scopeId;
+                                    revision[0] = null;
+                                    loaded[0] = false;
+                                    allRows.clear();
+                                    adapter.setItems(Collections.<ProfileRow>emptyList());
+                                    listView.setVisibility(View.GONE);
+                                    status.setVisibility(View.VISIBLE);
+                                    status.setText("正在切换查看范围…");
+                                    load.run();
+                                }
+                            });
+                }
+            });
+
             final Runnable poll = new Runnable() {
                 public void run() { if (dialog.isShowing()) { load.run(); MAIN.postDelayed(this, 2000); } }
             };
@@ -1728,12 +2028,13 @@ final class DataViews {
                         Toast.makeText(ctx, "请先开启「离职同事统计」", Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    if (ArchiveRuntime.current(ctx) == null) {
-                        Toast.makeText(ctx, "当前账号或企业尚未确认，请确认已登录并重启飞书", Toast.LENGTH_LONG).show();
-                        return;
-                    }
                     ArchiveSync.requestRefresh(ctx);
-                    Toast.makeText(ctx, "已请求刷新当前组织", Toast.LENGTH_SHORT).show();
+                    revision[0] = null;
+                    if (ArchiveRuntime.current(ctx) == null) {
+                        Toast.makeText(ctx, "已重新扫描历史存档（当前未确认登录账号，无法在线刷新组织）", Toast.LENGTH_LONG).show();
+                    } else {
+                        Toast.makeText(ctx, "已请求刷新当前组织并重扫历史存档", Toast.LENGTH_SHORT).show();
+                    }
                     load.run();
                 }
             });
@@ -1764,7 +2065,7 @@ final class DataViews {
         });
     }
 
-    /** 记录页后台刷新人数文本；不阻塞 UI 线程，不重建页签、列表和已打开的对话框。 */
+    /** 记录页后台刷新人数文本（展示全量含历史人数 + 当前登录账号人数）；不阻塞 UI 线程。 */
     static View archiveCountRow(final Context ctx, final boolean resigned, View.OnClickListener click) {
         final View row = Ui.navRow(ctx, resigned ? "离职名单" : "全员档案", "正在读取…", Ui.ACCENT, click);
         final TextView subtitle = (TextView) ((ViewGroup) ((ViewGroup) row).getChildAt(0)).getChildAt(1);
@@ -1774,24 +2075,36 @@ final class DataViews {
             @Override public void run() {
                 if (!row.isAttachedToWindow()) return;
                 if (busy.compareAndSet(false, true)) {
-                    final String requestedScope = ArchiveRuntime.key(ctx);
                     final String prevRev = revision[0];
                     IO.execute(new Runnable() {
                         @Override public void run() {
                             try {
-                                final String next = archiveRevision(archiveFile("profiles.json"))
-                                        + (resigned ? "|" + archiveRevision(archiveFile("resigned_all.json")) : "");
+                                File filesDir = HistoricalArchiveScanner.resolveFilesDir(ctx);
+                                ArchiveScope cur = ArchiveRuntime.current(ctx);
+                                final String next = HistoricalArchiveScanner.fingerprint(filesDir, cur);
                                 if (!next.equals(prevRev)) {
-                                    final int count = resigned ? resignCount() : profilesCount();
+                                    HistoricalArchiveScanner.ScopedData data =
+                                            HistoricalArchiveScanner.load(filesDir, cur, HistoricalArchiveScanner.SCOPE_ALL);
+                                    final int total = resigned ? data.totalResignedCount : data.totalProfileCount;
+                                    final int curCnt = resigned ? data.currentResignedCount : data.currentProfileCount;
+                                    final String text = formatArchiveCountSubtitle(total, curCnt);
                                     revision[0] = next;
                                     MAIN.post(new Runnable() {
                                         @Override public void run() {
-                                            if (row.isAttachedToWindow() && requestedScope.equals(ArchiveRuntime.key(ctx))) {
-                                                subtitle.setText(count >= 0 ? count + " 人" : "读取失败，请刷新重试");
+                                            if (row.isAttachedToWindow()) {
+                                                subtitle.setText(text);
                                             }
                                         }
                                     });
                                 }
+                            } catch (Throwable ignored) {
+                                MAIN.post(new Runnable() {
+                                    @Override public void run() {
+                                        if (row.isAttachedToWindow() && revision[0] == null) {
+                                            subtitle.setText("读取失败，请刷新重试");
+                                        }
+                                    }
+                                });
                             } finally {
                                 busy.set(false);
                             }
@@ -1808,14 +2121,14 @@ final class DataViews {
         return row;
     }
 
-    /** 离职名单人数（读 resigned_all.json 顶层键数）。 */
+    static String formatArchiveCountSubtitle(int total, int currentCount) {
+        return HistoricalArchiveScanner.formatCountSubtitle(total, currentCount);
+    }
+
+    /** 离职名单人数（默认统计全量多账号含历史去重人数）。 */
     static int resignCount() {
         try {
-            File f = archiveFile("resigned_all.json");
-            File profiles = archiveFile("profiles.json");
-            JSONObject o = f.isFile() ? new JSONObject(Config.read(f)) : new JSONObject();
-            JSONObject p = profiles.isFile() ? new JSONObject(Config.read(profiles)) : new JSONObject();
-            return ResignedArchive.combine(o, p, System.currentTimeMillis()).length();
+            return HistoricalArchiveScanner.load((Context) null, HistoricalArchiveScanner.SCOPE_ALL).totalResignedCount;
         } catch (Throwable t) { return -1; }
     }
 

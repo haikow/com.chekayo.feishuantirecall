@@ -134,6 +134,7 @@ build.sh / build.ps1    一键构建（Linux / Windows）
 | [@haikow](https://github.com/haikow) | 项目发起与社区维护 |
 | [@naiheSH](https://github.com/naiheSH) | 修复屏蔽消息速览误拦搜索页导致的闪退（#5） |
 | [@HansYeoh](https://github.com/HansYeoh) | 飞书 8.x 适配：messages 列序运行时自适应 + 双 provider hook（#6） |
+| [@a251231](https://github.com/a251231) | 旧档案即刻迁移与企业隔离兼容修复、架构性能与 CI 门禁优化（#15、#17） |
 
 > 欢迎提 PR 参与适配与修复， CONTRIBUTING.md 有方法论；所有被合入的贡献都会在这里署名。
 

@@ -25,13 +25,19 @@ public final class ArchiveSync {
     /** 模块 → 飞书：请把档案/离职名单推过来（模块进程活着时才收得到 PUSH）。 */
     public static final String ACTION_PULL = "com.chekayo.feishuantirecall.ARCHIVE_PULL";
     public static final String ACTION_REFRESH = "com.chekayo.feishuantirecall.ARCHIVE_REFRESH";
+    public static final String ACTION_OPEN_PROFILE = "com.chekayo.feishuantirecall.OPEN_PROFILE";
 
     private static final long MAX_ARCHIVE_BYTES = 16L * 1024L * 1024L;
     private static final int SMALL_FALLBACK_LIMIT = 200 * 1024;
     private static final int MAX_BROADCAST_RECV_BYTES = 256 * 1024;
     private static final int STREAM_BUF_SIZE = 32 * 1024;
+    private static volatile String lastPushedHistoryFp = "";
 
     private ArchiveSync() { }
+
+    public static void invalidateHistoryPushCache() {
+        lastPushedHistoryFp = "";
+    }
 
     public static void requestRefresh(Context ctx) {
         if (ctx == null) return;
@@ -161,18 +167,96 @@ public final class ArchiveSync {
         return false;
     }
 
-    public static void pushProfiles() { pushToModule("profiles.json"); }
-    public static void pushResigned() { pushToModule("resigned_all.json"); }
+    private static boolean pushBytesViaProviderStream(Context c, byte[] payload, ArchiveScope scope, String name) {
+        if (payload == null || payload.length == 0 || payload.length > MAX_ARCHIVE_BYTES) return false;
+        try {
+            String token = UUID.randomUUID().toString().replace("-", "");
+            Uri stageUri = Uri.parse("content://" + ConfigProvider.AUTHORITY + "/archive_stage/" + token);
+            OutputStream raw = c.getContentResolver().openOutputStream(stageUri, "w");
+            if (raw == null) return false;
+            try {
+                GZIPOutputStream gz = new GZIPOutputStream(new BufferedOutputStream(raw));
+                try {
+                    gz.write(payload);
+                } finally { gz.close(); }
+            } finally {
+                try { raw.close(); } catch (Throwable ignored) {}
+            }
+            if (!ArchiveRuntime.isCurrent(scope)) return false;
+            Bundle extras = ArchiveRuntime.bundle(scope);
+            extras.putString("token", token);
+            extras.putBoolean("gzip", true);
+            Bundle result = c.getContentResolver().call(ConfigProvider.URI, "commitFile", name, extras);
+            if (result != null && result.getBoolean("ok")) {
+                Diag.w("档案同步: 历史快照FD流式已确认 " + name + " bytes=" + payload.length);
+                return true;
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("fucklark", "历史快照 FD 流式推送失败 name=" + name, t);
+        }
+        return false;
+    }
+
+    private static boolean pushBytesToModule(Context c, ArchiveScope scope, String name, byte[] payload) {
+        if (payload == null || payload.length == 0 || payload.length > MAX_ARCHIVE_BYTES) return false;
+        if (pushBytesViaProviderStream(c, payload, scope, name)) return true;
+        if (payload.length > SMALL_FALLBACK_LIMIT) return false;
+        try {
+            if (!ArchiveRuntime.isCurrent(scope)) return false;
+            Bundle extras = ArchiveRuntime.bundle(scope);
+            extras.putByteArray("data", payload);
+            Bundle result = c.getContentResolver().call(ConfigProvider.URI, "putFile", name, extras);
+            return result != null && result.getBoolean("ok");
+        } catch (Throwable t) {
+            android.util.Log.w("fucklark", "历史快照 putFile 失败 name=" + name, t);
+            return false;
+        }
+    }
+
+    /** 将飞书本机全部历史/多账号聚合快照推送到模块 history_snapshot 目录（只读查看用，不污染当前范围）。 */
+    public static boolean pushHistorySnapshot(boolean force) {
+        try {
+            Context c = Config.appContextForSync();
+            if (c == null || Config.MODULE_PKG.equals(c.getPackageName())) return false;
+            ArchiveScope scope = ArchiveRuntime.current(c);
+            if (scope == null || !ArchiveRuntime.isCurrent(scope)) return false;
+            File filesDir = c.getFilesDir();
+            String fp = scope.key() + ":" + scope.revision + "|" + HistoricalArchiveScanner.hostRawFingerprint(filesDir);
+            if (!force && fp.equals(lastPushedHistoryFp)) return true;
+            HistoricalArchiveScanner.HostExport export = HistoricalArchiveScanner.exportForHostSync(filesDir, scope);
+            boolean okRes = pushBytesToModule(c, scope, HistoricalArchiveScanner.SNAPSHOT_RESIGNED, export.resignedBytes);
+            boolean okProf = pushBytesToModule(c, scope, HistoricalArchiveScanner.SNAPSHOT_PROFILES, export.profilesBytes);
+            if (okRes && okProf) {
+                lastPushedHistoryFp = fp;
+                return true;
+            }
+        } catch (Throwable error) {
+            Diag.w("历史档案快照同步失败 " + error.getClass().getSimpleName());
+        }
+        return false;
+    }
+
+    public static void pushProfiles() {
+        pushToModule("profiles.json");
+        pushHistorySnapshot(false);
+    }
+
+    public static void pushResigned() {
+        pushToModule("resigned_all.json");
+        pushHistorySnapshot(false);
+    }
+
     /** 后台消息存档（文本日志），供桌面统计条数。 */
     public static void pushNotifArchive() { pushToModule("notif_archive.txt"); }
 
-    /** 一次把当前范围的档案、离职名单和提醒事件推过去。 */
+    /** 一次把当前范围的档案、离职名单、提醒事件及多账号历史快照推过去。 */
     public static boolean pushAll() {
         boolean profiles = pushToModule("profiles.json");
         boolean resigned = pushToModule("resigned_all.json");
         boolean events = pushToModule("employment_events.json");
         boolean organization = pushToModule("organization_tree.json");
-        return profiles && resigned && events && organization;
+        boolean history = pushHistorySnapshot(false);
+        return profiles && resigned && events && organization && history;
     }
 
     /** 模块进程接收小文件档案推送并落盘（manifest 注册）。 */

@@ -47,6 +47,14 @@ public class ConfigProvider extends ContentProvider {
     private static final Pattern ARCHIVE_NAME = Pattern.compile("[A-Za-z0-9_]+\\.(json|txt)");
     private static final ConcurrentHashMap<String, Boolean> VERIFIED_HOSTS = new ConcurrentHashMap<String, Boolean>();
 
+    public static String stageOpenProfileRequest(String hostPkg, String uid) {
+        return ProfileCardSyncHelper.stageOpenProfileRequest(hostPkg, uid);
+    }
+
+    public static String consumeOpenProfileRequest(String callerPkg, String token) {
+        return ProfileCardSyncHelper.consumeOpenProfileRequest(callerPkg, token);
+    }
+
     @Override public boolean onCreate() { return true; }
 
     @Override public synchronized Bundle call(String method, String arg, Bundle extras) {
@@ -64,6 +72,13 @@ public class ConfigProvider extends ContentProvider {
             Config.registerHostPackage(callerPkg);
         }
         try {
+            if ("consumeOpenProfile".equals(method)) {
+                String uid = consumeOpenProfileRequest(callerPkg, arg);
+                Bundle b = new Bundle();
+                b.putBoolean("ok", !uid.isEmpty());
+                if (!uid.isEmpty()) b.putString("uid", uid);
+                return b;
+            }
             if ("archiveActivate".equals(method)) {
                 if (Config.MODULE_PKG.equals(callerPkg) || extras == null) throw new SecurityException("Host scope required");
                 ArchiveScope scope = ArchiveRuntime.fromBundle(callerPkg, extras);
