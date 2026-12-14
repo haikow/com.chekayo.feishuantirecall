@@ -1338,40 +1338,17 @@ final class DataViews {
         final String detailText = sb.toString();
         final String cardUid = resolveProfileCardUid(uid, pr, resignedEntry);
 
-        LinearLayout contentBox = new LinearLayout(ctx);
-        contentBox.setOrientation(LinearLayout.VERTICAL);
-        int p = Ui.dp(ctx, 16);
-        contentBox.setPadding(p, p, p, p);
-
         TextView tv = new TextView(ctx);
         tv.setText(detailText);
         tv.setTextSize(14);
         tv.setLineSpacing(0f, 1.25f);
         tv.setTextColor(Ui.titleColor(ctx));
         tv.setTextIsSelectable(true);
-        contentBox.addView(tv);
-
-        final AlertDialog[] dialogHolder = new AlertDialog[1];
-        if (!cardUid.isEmpty()) {
-            TextView openCardBtn = createScopeSelectorBar(ctx, "打开飞书资料卡  →");
-            openCardBtn.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            btnLp.topMargin = Ui.dp(ctx, 14);
-            contentBox.addView(openCardBtn, btnLp);
-            openCardBtn.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    if (watchCurrentScopeOnly && !detailScope.equals(ArchiveRuntime.key(ctx))) return;
-                    if (dialogHolder[0] != null && Config.MODULE_PKG.equals(ctx.getPackageName())) {
-                        dialogHolder[0].dismiss();
-                    }
-                    openProfileCard(ctx, cardUid);
-                }
-            });
-        }
+        int p = Ui.dp(ctx, 16);
+        tv.setPadding(p, p, p, p);
 
         ScrollView sv = new ScrollView(ctx);
-        sv.addView(contentBox);
+        sv.addView(tv);
 
         AlertDialog.Builder builder = new AlertDialog.Builder(ctx)
                 .setTitle(name)
@@ -1399,7 +1376,6 @@ final class DataViews {
             });
         }
         final AlertDialog detailDialog = Ui.showDialog(builder);
-        dialogHolder[0] = detailDialog;
         if (watchCurrentScopeOnly) {
             final Runnable scopeWatch = new Runnable() {
                 public void run() {
