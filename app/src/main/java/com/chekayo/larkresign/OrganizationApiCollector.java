@@ -154,10 +154,10 @@ final class OrganizationApiCollector {
             activeRun = run;
             run.segmentStarted = android.os.SystemClock.elapsedRealtime();
             // 部门遍历可能耗时或因接口受限提前结束，先幂等迁入本宿主已有旧档案并同步。
+            int earlyMigrated = 0;
             try {
-                int earlyMigrated = LegacyArchiveMigration.migrateScope(appContext.getFilesDir(), run.scope);
+                earlyMigrated = LegacyArchiveMigration.migrateScope(appContext.getFilesDir(), run.scope);
                 if (earlyMigrated > 0) {
-                    run.importedLegacy += earlyMigrated;
                     com.chekayo.feishuantirecall.ArchiveSync.pushAll();
                     com.chekayo.feishuantirecall.Diag.w("组织采集启动前已迁入旧档案 " + earlyMigrated + " 条");
                 }
@@ -166,11 +166,13 @@ final class OrganizationApiCollector {
                 com.chekayo.feishuantirecall.Diag.w("组织采集启动前迁移旧档案失败: " + error.getClass().getSimpleName());
             }
             if (run.restoreCheckpoint()) {
+                run.importedLegacy += earlyMigrated;
                 android.util.Log.i(TAG, "组织采集已恢复断点：部门页=" + run.departmentCount + "，成员=" + run.members.size());
                 com.chekayo.feishuantirecall.Diag.w("组织采集已恢复断点：部门页=" + run.departmentCount + "，成员=" + run.members.size());
                 run.nextDepartment();
                 return;
             }
+            run.importedLegacy += earlyMigrated;
             Class<?> builder = hostLoader.loadClass(DEPT_REQUEST + "$Builder");
             Object requestBuilder = builder.newInstance();
             setEnum(requestBuilder, "sync_data_strategy", STRATEGY_CLASS, "FORCE_SERVER");

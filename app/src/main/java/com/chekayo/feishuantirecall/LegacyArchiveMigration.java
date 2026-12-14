@@ -51,12 +51,16 @@ public final class LegacyArchiveMigration {
             JSONObject paired = new JSONObject();
             Map<String, String> knownTenants = new HashMap<String, String>();
             File profilesFile = new File(dir, "profiles.json");
+            File resignedAllFile = new File(dir, "resigned_all.json");
+            File resignedLatestFile = new File(dir, "resigned_latest.json");
             collectKnownTenants(profilesFile, knownTenants);
+            collectKnownTenants(resignedAllFile, knownTenants);
+            collectKnownTenants(resignedLatestFile, knownTenants);
             readInto(profilesFile, paired, tenant, false, knownTenants, allowMissingTenant);
             for (String uid : keys(paired)) merge(result, paired.getJSONObject(uid));
-            // 旧累计名单常不含 tenant_id，优先由同目录同 ID 的资料核验企业；本账号专属目录无冲突时允许补归属。
-            readInto(new File(dir, "resigned_all.json"), result, tenant, true, knownTenants, allowMissingTenant);
-            readInto(new File(dir, "resigned_latest.json"), result, tenant, true, knownTenants, allowMissingTenant);
+            // 旧累计名单常不含 tenant_id，优先由同目录同 ID 的显式企业信息核验；本账号专属目录无冲突时允许补归属。
+            readInto(resignedAllFile, result, tenant, true, knownTenants, allowMissingTenant);
+            readInto(resignedLatestFile, result, tenant, true, knownTenants, allowMissingTenant);
         }
         return result;
     }
@@ -125,7 +129,10 @@ public final class LegacyArchiveMigration {
         String id = uid(input.optString("id", input.optString("chatter_id", key)));
         if (id.isEmpty() || !key.isEmpty() && !id.equals(uid(key))) return;
         String owner = normalizeTenant(input.optString("tenant_id", ""));
-        if (!owner.isEmpty()) knownTenants.put(id, owner);
+        if (owner.isEmpty()) return;
+        String existing = knownTenants.get(id);
+        if (existing == null) knownTenants.put(id, owner);
+        else if (!existing.equals(owner)) knownTenants.put(id, "__CONFLICT__");
     }
 
     private static String normalizeTenant(String value) {
@@ -255,8 +262,9 @@ public final class LegacyArchiveMigration {
             if (changed > 0) {
                 // 历史导入不进入 EmploymentEvents.observe，不触发新离职提醒。
                 ArchiveScopeStore.write(profiles, current.toString(1));
-                ResignedArchive.update(profiles, current);
             }
+            // 即使 profiles.json 未新增字段，也核验派生离职名单以便异常重试时自愈。
+            ResignedArchive.update(profiles, current);
             return changed;
         }
     }

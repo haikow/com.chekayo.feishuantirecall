@@ -21,9 +21,11 @@ public final class EmploymentEvents {
         while (ids.hasNext()) {
             String id = ids.next(); JSONObject row = after.optJSONObject(id), old = before.optJSONObject(id);
             if (row == null || !row.has("is_resigned") || row.optInt("chatter_type", 0) == 2) continue;
+            if (isLegacyOnly(row)) continue;
             boolean resigned = row.optBoolean("is_resigned");
-            boolean knownBefore = states.has(id) || (old != null && old.has("is_resigned"));
-            boolean previous = states.has(id) ? states.optBoolean(id) : old != null && old.optBoolean("is_resigned", false);
+            boolean liveOld = old != null && old.has("is_resigned") && !isLegacyOnly(old);
+            boolean knownBefore = states.has(id) || liveOld;
+            boolean previous = states.has(id) ? states.optBoolean(id) : liveOld && old.optBoolean("is_resigned", false);
             if (!states.has(id) || states.optBoolean(id) != resigned) { states.put(id, resigned); changed = true; }
             // The event ledger is persisted first. Retrying a failed profile write cannot duplicate an event.
             // 扩大组织遍历范围后首次发现的历史离职成员也只建档，不能冒充新离职。
@@ -96,6 +98,11 @@ public final class EmploymentEvents {
         for (JSONObject event : merged.values()) { if (skip > 0) { skip--; continue; } bounded.put(event); }
         result.put("events", bounded).put("sequence", Math.max(current.optLong("sequence"), incoming.optLong("sequence")));
         return result;
+    }
+    /** 仅来自旧档案导入且尚未经实时接口核验的记录，不作为新离职提醒的实时基线。 */
+    private static boolean isLegacyOnly(JSONObject row) {
+        return row != null && row.optLong("legacy_imported_at", 0) > 0
+                && row.optLong("api_at", 0) <= 0 && row.optLong("basic_verified_at", 0) <= 0;
     }
     private EmploymentEvents() { }
 }

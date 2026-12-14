@@ -1085,7 +1085,7 @@ final class DataViews {
                         return;
                     }
                     ArchiveSync.requestRefresh(ctx);
-                    Toast.makeText(ctx, "已开始刷新离职名单", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(ctx, "已请求刷新离职名单", Toast.LENGTH_SHORT).show();
                     triggerLoad.run();
                 }
             });
@@ -1733,7 +1733,7 @@ final class DataViews {
                         return;
                     }
                     ArchiveSync.requestRefresh(ctx);
-                    Toast.makeText(ctx, "已开始刷新当前组织", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(ctx, "已请求刷新当前组织", Toast.LENGTH_SHORT).show();
                     load.run();
                 }
             });
