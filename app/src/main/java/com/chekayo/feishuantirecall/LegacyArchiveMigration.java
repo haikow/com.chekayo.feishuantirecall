@@ -238,8 +238,8 @@ public final class LegacyArchiveMigration {
                 JSONObject record = current.optJSONObject(id);
                 boolean gone = row.optBoolean("legacy_was_resigned", false);
                 if (record == null && !localHistory && !rosterIds.contains(id) && !(gone && verifiedIds.contains(id))) continue;
+                String before = record == null ? "" : record.toString();
                 if (record == null) record = new JSONObject().put("id", id).put("tenant_id", tenant).put("is_home", true);
-                String before = record.toString();
                 for (String key : TEXT) {
                     String value = row.optString(key);
                     if (record.optString(key).isEmpty() && !value.isEmpty()) record.put(key, value);

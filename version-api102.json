@@ -1,11 +1,11 @@
 {
-  "versionCode": 1039,
-  "versionName": "1.8.17-api102",
+  "versionCode": 1040,
+  "versionName": "1.8.18-api102",
   "channel": "https://t.me/fucklark",
-  "changelog": "· 日志格式化：优化中文日志显示，合并重复记录，完善分类筛选、固定高度阅读区和滚动条。\n· 成员档案更新模式：通过宿主 SDK 主动更新，补全部门与负责人采集；支持手动、定时刷新，完善账号企业隔离及旧档案迁移去重。\n· 高版本时间常驻适配：兼容飞书 8.9.5 的新版消息渲染链路，修复时间常驻及点击切换“当前格式 ↔ 完整年月日时分秒”。\n· 撤回描边适配：优化高版本飞书的撤回消息描边显示，保留原消息正文及会话列表原文摘要。",
+  "changelog": "· 修复升级 1.8.17 后旧离职名单与全员档案显示为空的问题：范围就绪及采集启动前即刻幂等迁移本宿主旧档案，不再依赖组织部门遍历完成。\n· 放宽当前账号专属旧目录（兼容 7.x 数字 UID 与 8.x MD5 哈希目录）缺失 tenant_id 且无企业冲突的历史离职与资料迁移，并保留 chatter_type。\n· 健壮化 Passport 身份读取，将范围同步、迁移与组织采集关键事件写入脱敏诊断日志。\n· 记录页实时展示账号/企业状态，补齐手动刷新反馈及诊断日志开关未开启提示。",
   "downloads": [
-    "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/39-1.8.17",
+    "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/40-1.8.18",
     "https://t.me/fucklark"
   ],
-  "download": "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/39-1.8.17"
+  "download": "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/40-1.8.18"
 }

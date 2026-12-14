@@ -47,12 +47,13 @@ try {
     $testCp = "$recallOut${sep}$baseCp"
     $recallTests = @(
         'tests/recall/RecallBehaviorTest.java',
-        'tests/recall/RecallAuditRegressionTest.java'
+        'tests/recall/RecallAuditRegressionTest.java',
+        'tests/recall/ArchiveMigrationRegressionTest.java'
     )
     & javac -encoding UTF-8 -source 8 -target 8 -cp $testCp -d $recallOut $recallTests
     if ($LASTEXITCODE) { throw 'Java test compilation failed.' }
 
-    foreach ($recallTest in @('RecallBehaviorTest', 'RecallAuditRegressionTest')) {
+    foreach ($recallTest in @('RecallBehaviorTest', 'RecallAuditRegressionTest', 'ArchiveMigrationRegressionTest')) {
         & java -cp $testCp "com.chekayo.feishuantirecall.$recallTest"
         if ($LASTEXITCODE) { throw "$recallTest failed." }
     }

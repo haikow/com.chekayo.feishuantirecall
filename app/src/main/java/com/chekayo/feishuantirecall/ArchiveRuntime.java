@@ -71,7 +71,7 @@ public final class ArchiveRuntime {
         } catch (NoSuchMethodException ignored) {
             return null;
         } catch (Throwable ignored) {
-            return null;
+            return Boolean.FALSE;
         }
     }
 
