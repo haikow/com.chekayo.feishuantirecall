@@ -12,9 +12,6 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-
 /**
  * 翻译控件可能在撤回前已经开始请求，甚至持有旧消息模型。
  * 普通聊天与话题页分别绑定动画、文字标签和入口，撤回后停止内部动画、隐藏入口，
@@ -114,8 +111,8 @@ final class RecallTranslationUi {
         if (message.getReturnType() != cl.loadClass("com.ss.android.lark.chat.entity.message.Message"))
             throw new NoSuchMethodException("translation message lookup");
         for (Constructor<?> constructor : type.getDeclaredConstructors()) {
-            RecallHooks.hook(constructor, "recall.translation.owner." + constructor.toString(), new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam param) {
+            RecallHooks.hook(constructor, "recall.translation.owner." + constructor.toString(), new HookBridge.Callback() {
+                @Override protected void after(HookBridge.CallFrame param) {
                     try { handlerAccounts.put(param.thisObject, RecallMessages.account()); }
                     catch (Throwable ignored) {}
                 }
@@ -149,11 +146,11 @@ final class RecallTranslationUi {
         }
     }
 
-    static final class BindHook extends XC_MethodHook {
+    static final class BindHook extends HookBridge.Callback {
         private final Field field;
         private final Field[] extras;
         BindHook(Field field, Field... extras) { this.field = field; this.extras = extras; }
-        @Override protected void beforeHookedMethod(MethodHookParam param) {
+        @Override protected void before(HookBridge.CallFrame param) {
             View view = null;
             Binding binding = null;
             try {
@@ -164,7 +161,7 @@ final class RecallTranslationUi {
                 if (binding != null && binding.suppress(view, RecallMessages.account())) { param.setResult(null); return; }
             } catch (Throwable ignored) {}
         }
-        @Override protected void afterHookedMethod(MethodHookParam param) {
+        @Override protected void after(HookBridge.CallFrame param) {
             // 撤回可能恰好发生在宿主 bind 过程中，故原方法后再查一次。
             // 普通或复用行保留宿主自己的可见性与点击监听器。
             try {
@@ -176,8 +173,8 @@ final class RecallTranslationUi {
         }
     }
 
-    static final class StartHook extends XC_MethodHook {
-        @Override protected void beforeHookedMethod(MethodHookParam param) {
+    static final class StartHook extends HookBridge.Callback {
+        @Override protected void before(HookBridge.CallFrame param) {
             try {
                 View view = (View) param.thisObject;
                 Binding binding = bindings.get(view);

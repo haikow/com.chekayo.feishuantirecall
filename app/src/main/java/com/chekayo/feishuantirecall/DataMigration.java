@@ -31,9 +31,6 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-
 /** Exports and restores module-owned configuration and persistent archives through Android SAF. */
 public final class DataMigration {
     private static final int REQ_EXPORT = 0x6F31;
@@ -57,8 +54,9 @@ public final class DataMigration {
         if (installed) return;
         installed = true;
         try {
-            XposedBridge.hookAllMethods(Activity.class, "onActivityResult", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
+            HookBridge.hookAllMethods(Activity.class, "onActivityResult",
+                    "migration.Activity.onActivityResult", new HookBridge.Callback() {
+                @Override protected void after(HookBridge.CallFrame p) {
                     int request = (Integer) p.args[0];
                     int result = (Integer) p.args[1];
                     Intent data = (Intent) p.args[2];
@@ -380,7 +378,7 @@ public final class DataMigration {
 
     private static void logWarn(String msg, Throwable t) {
         try { android.util.Log.w("fucklark", msg, t); } catch (Throwable ignored) {}
-        try { XposedBridge.log("[fucklark] " + msg + ": " + t); } catch (Throwable ignored) {}
+        try { HookBridge.log("[fucklark] " + msg + ": " + t); } catch (Throwable ignored) {}
     }
 
     private static void toast(Context c, String text) { Toast.makeText(c, text, Toast.LENGTH_LONG).show(); }

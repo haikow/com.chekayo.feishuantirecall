@@ -9,13 +9,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
-import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.IXposedHookZygoteInit;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
-
 /**
  * 飞书防撤回 (com.ss.android.lark) —— 双层方案
  *
@@ -27,7 +20,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
  *
  * 2) Java 消息模型兜底: 首次遇到模型时动态发现内容 getter，按账号/会话/消息缓存原文。
  */
-public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit {
+public class AntiRecall {
 
     // 支持的目标包: 国内版飞书 + 国际版 Lark。LSPosed 按 xposedscope 列表注入对应进程。
     static final String PKG_FEISHU = "com.ss.android.lark";
@@ -64,7 +57,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
     // 归档证书解析只做一次；PackageManager 在部分 ROM 上解析模块 APK 很慢或会抛错。
     private static volatile int SIGNATURE_STATE = 0; // 0=未检查，1=可信/读取失败放行，2=证书不匹配
 
-    static volatile String MODULE_PATH = null;
+    public static volatile String MODULE_PATH = null;
     private static volatile boolean NATIVE_LIB_LOADED = false;
     static volatile boolean NATIVE_STARTED = false;
 
@@ -104,30 +97,38 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
     /** JNI: 设当前目标包的 files 目录(国内/国际版自适应), native 据此拼日志/kicked/leave 路径。 */
     public static native void nativeSetDataDir(String dir);
 
-    @Override
-    public void initZygote(IXposedHookZygoteInit.StartupParam sp) {
-        MODULE_PATH = sp.modulePath;
+    public static void setModulePath(String modulePath) {
+        MODULE_PATH = modulePath;
+    }
+
+    static android.content.Context currentApplicationContext() {
+        try {
+            Object app = Reflect.callStaticMethod(Class.forName("android.app.ActivityThread"), "currentApplication");
+            if (app instanceof android.content.Context) return (android.content.Context) app;
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     static volatile boolean CONFIG_BRIDGE_INSTALLED = false;
 
     /** 跨进程配置桥：Application 就绪后 setContext + 注册 ACTION_SYNC（EXPORTED）。 */
-    static void installConfigBridge() {
+    public static void installConfigBridge() {
         if (CONFIG_BRIDGE_INSTALLED) return;
         CONFIG_BRIDGE_INSTALLED = true;
         try {
-            Object app = XposedHelpers.callStaticMethod(Class.forName("android.app.AndroidAppHelper"), "currentApplication");
-            if (app instanceof android.content.Context) {
-                bindConfigBridge((android.content.Context) app);
+            android.content.Context app = currentApplicationContext();
+            if (app != null) {
+                bindConfigBridge(app);
                 RecallMessages.applicationReady = true;
                 RecallMessages.refreshAccount();
                 return;
             }
         } catch (Throwable ignored) {}
         try {
-            XposedHelpers.findAndHookMethod(android.app.Instrumentation.class, "callApplicationOnCreate",
-                    android.app.Application.class, new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
+            HookBridge.hookMethod(android.app.Instrumentation.class, "callApplicationOnCreate",
+                    new Class<?>[]{android.app.Application.class},
+                    "antirecall.configbridge.callApplicationOnCreate", new HookBridge.Callback() {
+                @Override protected void after(HookBridge.CallFrame p) {
                     try {
                         if (p.args[0] instanceof android.content.Context) {
                             bindConfigBridge((android.content.Context) p.args[0]);
@@ -138,7 +139,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
                 }
             });
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] config bridge defer failed: " + t);
+            HookBridge.log("[fucklark] config bridge defer failed: " + t);
         }
     }
 
@@ -183,7 +184,8 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
             } else {
                 c.registerReceiver(receiver, syncFilter);
             }
-            XposedBridge.log("[fucklark] config bridge bound pkg=" + c.getPackageName() + " main=" + isMain);
+            HotReloadSafety.markExternalCallback("antirecall.config-bridge-receiver");
+            HookBridge.log("[fucklark] config bridge bound pkg=" + c.getPackageName() + " main=" + isMain);
             // Context 就绪后再与模块权威源对齐一次；仅主进程启动定时轮询，避免子进程反复冲击 ConfigProvider
             try {
                 Config.loadAndAnnounce();
@@ -193,7 +195,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
                 }
             } catch (Throwable ignored) {}
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] config bridge bind failed: " + t);
+            HookBridge.log("[fucklark] config bridge bind failed: " + t);
         }
     }
 
@@ -217,10 +219,9 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
         worker.start();
     }
 
-    @Override
-    public void handleLoadPackage(LoadPackageParam lpparam) {
-        if (!isLarkFamily(lpparam.packageName) && !isLarkApp(lpparam.classLoader)) return;
-        PKG = lpparam.packageName;
+    public static void install(String packageName, ClassLoader classLoader) {
+        if (!isLarkFamily(packageName) && !isLarkApp(classLoader)) return;
+        PKG = packageName;
         boolean isMain = PKG.equals(currentProcessName());
         installConfigBridge();   // 锁定当前目标(进程内唯一), 下游 dataDir/getPackageInfo 随之自适应
 
@@ -235,7 +236,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
             NotifArchive.setFilesDir(fdir);
             try { Config.loadAndAnnounce(); } catch (Throwable ignored) {}
             installNotifHook();
-        } catch (Throwable t) { XposedBridge.log("[fucklark] notif archive init failed: " + t); }
+        } catch (Throwable t) { HookBridge.log("[fucklark] notif archive init failed: " + t); }
 
         if (!isMain) return;
 
@@ -243,41 +244,37 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
         installRecallUiRestore();
 
         // ---- 0.5) 去除聊天水印: hook View.setForeground, 丢弃水印包的前景 drawable ----
-        try { installWatermarkHook(); } catch (Throwable t) { XposedBridge.log("[fucklark] watermark init failed: " + t); }
+        try { installWatermarkHook(); } catch (Throwable t) { HookBridge.log("[fucklark] watermark init failed: " + t); }
 
         // ---- 0.55) 屏蔽输入框上方「消息速览」AI 总结小提示 ----
-        try { AiPeekBlock.install(); } catch (Throwable t) { XposedBridge.log("[fucklark] ai peek init failed: " + t); }
+        try { AiPeekBlock.install(); } catch (Throwable t) { HookBridge.log("[fucklark] ai peek init failed: " + t); }
 
-        try { MessageTimeDisplay.install(lpparam.classLoader); } catch (Throwable t) { XposedBridge.log("[fucklark] message time init failed: " + t); }
+        try { MessageTimeDisplay.install(classLoader); } catch (Throwable t) { HookBridge.log("[fucklark] message time init failed: " + t); }
 
         // ---- 0.56) 屏蔽消息中的「相关知识」AI 推荐卡片 ----
-        try { RelatedKnowledgeBlock.install(); } catch (Throwable t) { XposedBridge.log("[fucklark] related knowledge init failed: " + t); }
+        try { RelatedKnowledgeBlock.install(); } catch (Throwable t) { HookBridge.log("[fucklark] related knowledge init failed: " + t); }
 
         // ---- 0.6) 解除文件/图片下载限制: 加密聊天禁另存 -> 强制放行(按签名定位, 抗混淆) ----
-        try { FileDownloadUnlock.install(lpparam.classLoader); } catch (Throwable t) { XposedBridge.log("[fucklark] download unlock init failed: " + t); }
+        try { FileDownloadUnlock.install(classLoader); } catch (Throwable t) { HookBridge.log("[fucklark] download unlock init failed: " + t); }
 
         // ---- 0.65) 解除「保密模式」复制/转发限制: RestrictedMode 门禁拦截器 -> 全放行(按签名定位, 抗混淆) ----
-        try { RestrictedModeUnlock.install(lpparam.classLoader); } catch (Throwable t) { XposedBridge.log("[fucklark] restricted-mode unlock init failed: " + t); }
+        try { RestrictedModeUnlock.install(classLoader); } catch (Throwable t) { HookBridge.log("[fucklark] restricted-mode unlock init failed: " + t); }
 
         // ---- 0.7) 主页底部更新横幅: hook MainActivity.onResume, 有新版时注入横幅 ----
-        try { UpdateBanner.install(lpparam.classLoader); } catch (Throwable t) { XposedBridge.log("[fucklark] update banner init failed: " + t); }
+        try { UpdateBanner.install(classLoader); } catch (Throwable t) { HookBridge.log("[fucklark] update banner init failed: " + t); }
 
         // ---- 0.8) 下载文件另存到系统「下载」: 主进程监听 Lark/download, 写完即 MediaStore 复制到公共 Download ----
         try {
             installDownloadMirror();
-        } catch (Throwable t) { XposedBridge.log("[fucklark] download mirror init failed: " + t); }
+        } catch (Throwable t) { HookBridge.log("[fucklark] download mirror init failed: " + t); }
 
         // ---- 1) 防撤回三层独立安装：身份/Java 兜底、native SQL 拦截、原气泡标识 ----
-        installRecall(lpparam.classLoader);
+        installRecall(classLoader);
 
         // ---- 1.5) 防对方已读 (v2, Java 层): hook UpdateMessagesMeReadRequest 构造, 清空 message_ids/fold_ids ----
-        // 桌面版做法的忠实移植: 已读上报命令 UPDATE_MESSAGES_ME_READ 携带 message_ids, 清空即"标零条已读".
-        // 主路径 com.ss.android.lark.im.sdk.service.ImSdkMessageServiceImplV2.readMessageForChannel ->
-        //   rustclient jk(UPDATE_MESSAGES_ME_READ, UpdateMessagesMeReadRequest{message_ids,max_position,...}).
-        // pb 类名 com.bytedance.lark.pb.im.v1.UpdateMessagesMeReadRequest 稳定未混淆.
-        try { installAntiRead2(lpparam.classLoader); } catch (Throwable t) { alog("antiread2 install failed: " + t); }
-        ManualReadAction.install(lpparam.classLoader);
-        ConversationSwipeRead.install(lpparam.classLoader);
+        try { installAntiRead2(classLoader); } catch (Throwable t) { alog("antiread2 install failed: " + t); }
+        ManualReadAction.install(classLoader);
+        ConversationSwipeRead.install(classLoader);
 
         // 7.x and 8.x share the runtime-discovered getter hook; no version-specific mapper.
         RecallMessages.enableDynamicContentRestore();
@@ -315,8 +312,8 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
 
     static String feishuVersion() {
         try {
-            Object app = XposedHelpers.callStaticMethod(Class.forName("android.app.AndroidAppHelper"), "currentApplication");
-            android.content.Context ctx = (android.content.Context) app;
+            android.content.Context ctx = currentApplicationContext();
+            if (ctx == null) return "?";
             android.content.pm.PackageInfo pi = ctx.getPackageManager().getPackageInfo(PKG, 0);
             return pi.versionName + " (" + pi.versionCode + ")";
         } catch (Throwable t) { return "?"; }
@@ -325,29 +322,30 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
     /** 下载另存监听: 取 Application context 装 DownloadMirror; context 尚未就绪则 hook Instrumentation.callApplicationOnCreate 兜底。 */
     static void installDownloadMirror() {
         try {
-            Object app = XposedHelpers.callStaticMethod(Class.forName("android.app.AndroidAppHelper"), "currentApplication");
-            if (app instanceof android.content.Context) {
-                DownloadMirror.install((android.content.Context) app);
+            android.content.Context app = currentApplicationContext();
+            if (app != null) {
+                DownloadMirror.install(app);
                 return;
             }
         } catch (Throwable ignored) {}
         try {
-            XposedHelpers.findAndHookMethod(android.app.Instrumentation.class, "callApplicationOnCreate",
-                    android.app.Application.class, new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
+            HookBridge.hookMethod(android.app.Instrumentation.class, "callApplicationOnCreate",
+                    new Class<?>[]{android.app.Application.class},
+                    "antirecall.dlmirror.callApplicationOnCreate", new HookBridge.Callback() {
+                @Override protected void after(HookBridge.CallFrame p) {
                     if (p.args[0] instanceof android.content.Context) DownloadMirror.install((android.content.Context) p.args[0]);
                 }
             });
-        } catch (Throwable t) { XposedBridge.log("[fucklark][dl] defer install failed: " + t); }
+        } catch (Throwable t) { HookBridge.log("[fucklark][dl] defer install failed: " + t); }
     }
 
     /** 当前目标飞书包的 files 目录(国内/国际版 + /data/user/0 兼容)。 */
     static File larkFilesDir() {
         // 首选: App 真实 files 目录(getFilesDir), 任何包名/沙箱/工作资料/虚拟化都对; currentApplication 早期可能为 null -> 回退猜路径。
         try {
-            Object app = XposedHelpers.callStaticMethod(Class.forName("android.app.AndroidAppHelper"), "currentApplication");
-            if (app instanceof android.content.Context) {
-                File f = ((android.content.Context) app).getFilesDir();
+            android.content.Context app = currentApplicationContext();
+            if (app != null) {
+                File f = app.getFilesDir();
                 if (f != null) return f;
             }
         } catch (Throwable ignored) {}
@@ -358,16 +356,17 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
      *  notify(int,Notification) 内部转调本 3 参重载, 故只 hook 这一处即可覆盖两种调用。 */
     static void installNotifHook() {
         try {
-            XposedHelpers.findAndHookMethod(android.app.NotificationManager.class, "notify",
-                    String.class, int.class, android.app.Notification.class, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
+            HookBridge.hookMethod(android.app.NotificationManager.class, "notify",
+                    new Class<?>[]{String.class, int.class, android.app.Notification.class},
+                    "antirecall.NotificationManager.notify", new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     // 开关判定放进 capture()(内部节流热读磁盘配置), 以覆盖 :wschannel 进程 Config 内存不同步。
                     try { NotifArchive.capture((android.app.Notification) p.args[2]); } catch (Throwable ignored) {}
                 }
             });
-            XposedBridge.log("[fucklark] 后台消息存档: NotificationManager.notify 已 hook (进程 " + currentProcessName() + ")");
+            HookBridge.log("[fucklark] 后台消息存档: NotificationManager.notify 已 hook (进程 " + currentProcessName() + ")");
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] notif hook install failed: " + t);
+            HookBridge.log("[fucklark] notif hook install failed: " + t);
         }
     }
 
@@ -415,9 +414,9 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
                     }
                 }
             });
-            XposedBridge.log("[fucklark] 后台撤回 提示策略已注册 (进程 " + currentProcessName() + ")");
+            HookBridge.log("[fucklark] 后台撤回 提示策略已注册 (进程 " + currentProcessName() + ")");
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] recall UI restore hook failed: " + t);
+            HookBridge.log("[fucklark] recall UI restore hook failed: " + t);
         }
     }
 
@@ -469,9 +468,10 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
     // 纯客户端渲染, 去掉不影响对方、不改数据。按包名前缀判定(类名被混淆成单字母, 但包名 watermark 未混淆, 跨版本稳)。
     static void installWatermarkHook() {
         try {
-            XposedHelpers.findAndHookMethod(android.view.View.class, "setForeground",
-                    android.graphics.drawable.Drawable.class, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
+            HookBridge.hookMethod(android.view.View.class, "setForeground",
+                    new Class<?>[]{android.graphics.drawable.Drawable.class},
+                    "antirecall.View.setForeground", new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     try {
                         Object d = p.args[0];
                         if (Config.dewatermark && d != null
@@ -481,9 +481,9 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
                     } catch (Throwable ignored) {}
                 }
             });
-            XposedBridge.log("[fucklark] 去水印: View.setForeground 已 hook (进程 " + currentProcessName() + ")");
+            HookBridge.log("[fucklark] 去水印: View.setForeground 已 hook (进程 " + currentProcessName() + ")");
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] watermark hook install failed: " + t);
+            HookBridge.log("[fucklark] watermark hook install failed: " + t);
         }
     }
 
@@ -504,14 +504,14 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
 
     static void installRecall(ClassLoader cl) {
         try { RecallMessages.install(cl); }
-        catch (Throwable t) { Diag.once("[fucklark] recall message hook unavailable: " + t); XposedBridge.log("[fucklark] recall message hook unavailable: " + t); }
+        catch (Throwable t) { Diag.once("[fucklark] recall message hook unavailable: " + t); HookBridge.log("[fucklark] recall message hook unavailable: " + t); }
         try { startNative(); }
-        catch (Throwable t) { Diag.once("[antirecall] native start failed: " + t); XposedBridge.log("[antirecall] native start failed: " + t); }
+        catch (Throwable t) { Diag.once("[antirecall] native start failed: " + t); HookBridge.log("[antirecall] native start failed: " + t); }
         try { RecallBubbleUi.install(cl); }
-        catch (Throwable t) { Diag.once("[fucklark] recall bubble hook unavailable: " + t); XposedBridge.log("[fucklark] recall bubble hook unavailable: " + t); }
+        catch (Throwable t) { Diag.once("[fucklark] recall bubble hook unavailable: " + t); HookBridge.log("[fucklark] recall bubble hook unavailable: " + t); }
         RecallActionGuard.install(cl);
         try { RecallTranslationUi.install(cl); }
-        catch (Throwable t) { Diag.once("[fucklark] recall translation hook unavailable: " + t); XposedBridge.log("[fucklark] recall translation hook unavailable: " + t); }
+        catch (Throwable t) { Diag.once("[fucklark] recall translation hook unavailable: " + t); HookBridge.log("[fucklark] recall translation hook unavailable: " + t); }
     }
 
     /**
@@ -521,7 +521,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
     public static synchronized boolean ensureNativeLoaded() {
         if (NATIVE_LIB_LOADED) return true;
         if (MODULE_PATH == null) {
-            XposedBridge.log("[antirecall] ensureNativeLoaded: MODULE_PATH null (initZygote not called)");
+            HookBridge.log("[antirecall] ensureNativeLoaded: MODULE_PATH null (initZygote not called)");
             return false;
         }
         try {
@@ -583,11 +583,12 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
             }
 
             System.load(out.getAbsolutePath());
+            HotReloadSafety.markNativeHook("libantirecall.so");
             NATIVE_LIB_LOADED = true;
-            XposedBridge.log("[antirecall] native lib loaded: " + out.getAbsolutePath());
+            HookBridge.log("[antirecall] native lib loaded: " + out.getAbsolutePath());
             return true;
         } catch (Throwable t) {
-            XposedBridge.log("[antirecall] ensureNativeLoaded failed: " + t);
+            HookBridge.log("[antirecall] ensureNativeLoaded failed: " + t);
             return false;
         }
     }
@@ -605,7 +606,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
             Config.setFilesDir(filesDir);
             Diag.setFilesDir(filesDir);
             nativeSetLogDir(filesDir.getAbsolutePath());
-        } catch (Throwable t) { XposedBridge.log("[antirecall] setFilesDir err " + t); }
+        } catch (Throwable t) { HookBridge.log("[antirecall] setFilesDir err " + t); }
         // native 写退群/被踢日志时也进当前账号子目录
         try {
             AccountPaths.bind(null, PKG);
@@ -627,19 +628,20 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
             nativeSetRecall(Config.antirecall);
             nativeSetDiag(Config.diaglog);
             nativeSetKeepKicked(Config.keepkicked); nativeSetLeaveNotify(Config.leavenotify);
-            XposedBridge.log("[fucklark] antirecall=" + Config.antirecall + " resign=" + Config.resign
+            HookBridge.log("[fucklark] antirecall=" + Config.antirecall + " resign=" + Config.resign
                     + " antiread=" + Config.antiread + " diaglog=" + Config.diaglog
                     + " keepkicked=" + Config.keepkicked + " leavenotify=" + Config.leavenotify
                     + " updatedAt=" + Config.updatedAt());
-        } catch (Throwable t) { XposedBridge.log("[fucklark] config init err " + t); }
+        } catch (Throwable t) { HookBridge.log("[fucklark] config init err " + t); }
 
         // 诊断日志: 环境信息(每次冷启动一条, 仅在诊断开关开启时写)。飞书 versionName 在 Installer 线程解析。
-        Diag.w("==== 模块启动 v" + MODULE_VERSION
+        Diag.w("==== 模块启动 v" + ModuleBuild.VERSION
                 + " | 进程 " + currentProcessName() + " | abi " + android.os.Build.CPU_ABI + " ====");
         Diag.w("动态锚点策略: 消息模型/菜单/已读请求按签名与类型发现；协议类名仅作候选锚点；歧义时降级");
 
         RecallMessages.restoreAccounts();
 
+        HotReloadSafety.markThread("antirecall-installer");
         Thread t = new Thread(new Installer(), "antirecall-installer");
         t.setDaemon(true);
         t.start();
@@ -652,10 +654,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
             // 解析飞书版本 + 签名自校验(Application 就绪前 currentApplication()=null, 重试几次).
             android.content.Context ctx = null;
             for (int k = 0; k < 40; k++) {
-                try {
-                    Object app = XposedHelpers.callStaticMethod(Class.forName("android.app.AndroidAppHelper"), "currentApplication");
-                    ctx = (android.content.Context) app;
-                } catch (Throwable ignored) {}
+                ctx = currentApplicationContext();
                 if (ctx != null) break;
                 try { Thread.sleep(250); } catch (InterruptedException e) { break; }
             }
@@ -664,7 +663,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
             // 签名自校验（非阻断）：自编译或重打包构建仅在面板显示提示并隐藏赞赏入口，核心功能仍正常启用。
             TAMPER = checkSignature(ctx) ? 1 : 2;
             if (TAMPER == 2) {
-                XposedBridge.log("[fucklark] 检测到非官方签名构建（自编译或重打包），核心功能仍正常启用");
+                HookBridge.log("[fucklark] 检测到非官方签名构建（自编译或重打包），核心功能仍正常启用");
                 Diag.w("ℹ️ 当前为非官方签名构建（自编译或重打包），核心功能仍正常启用，赞赏入口已隐藏。");
             }
 
@@ -672,7 +671,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
                 try {
                     RecallMessages.refreshAccount();
                     if (tryInstall()) {
-                        XposedBridge.log("[antirecall] SQLite hook 安装成功：第 " + (i + 1) + " 次尝试，重试 " + i + " 次");
+                        HookBridge.log("[antirecall] SQLite hook 安装成功：第 " + (i + 1) + " 次尝试，重试 " + i + " 次");
                         Diag.w("防撤回进度 1/3：SQLite 拦截钩子已安装；正在观察消息库，尚未证明已命中撤回写入");
                         // 安装成功后转入维护循环: 周期维护 hook + 监听撤回代际变化 + 轮询退群提醒.
                         android.os.Handler mh = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -698,12 +697,12 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
                         }
                     }
                 } catch (Throwable e) {
-                    XposedBridge.log("[antirecall] tryInstall error: " + e);
+                    HookBridge.log("[antirecall] tryInstall error: " + e);
                     return;
                 }
                 try { Thread.sleep(150); } catch (InterruptedException e) { return; }
             }
-            XposedBridge.log("[antirecall] tryInstall gave up (no supported SQLite provider seen in time)");
+            HookBridge.log("[antirecall] tryInstall gave up (no supported SQLite provider seen in time)");
             Diag.w("防撤回失败：120 秒内未发现可用 SQLite provider（libwcdb2/libsqlcipher），请检查飞书版本与模块作用域");
         }
     }
@@ -719,7 +718,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
 
     // ── 防已读 ──────────────────────────────────────────────────────────
     static void alog(String m) {            // 优先专属 tag antiread-j (非主进程 native 未加载时 fallback)
-        try { nativeLog(m); } catch (Throwable t) { XposedBridge.log("[antiread] " + m); }
+        try { nativeLog(m); } catch (Throwable t) { HookBridge.log("[antiread] " + m); }
     }
 
     // ── 防对方已读 v2 (Java 层, 清 message_ids) ────────────────────────────
@@ -840,8 +839,9 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
             java.util.List<java.lang.reflect.Method> cands = discoverKn(impl, cbCls);
             if (cands.isEmpty()) throw new IllegalStateException("Kn 签名形状零命中");
             StringBuilder matched = new StringBuilder();
-            for (java.lang.reflect.Method c : cands) {
-                XposedBridge.hookMethod(c, new KnCaptureHook(c));
+            for (int idx = 0; idx < cands.size(); idx++) {
+                java.lang.reflect.Method c = cands.get(idx);
+                HookBridge.hook(c, "antiread.Kn#" + idx + "." + c.getName(), new KnCaptureHook(c));
                 if (matched.length() > 0) matched.append(" | ");
                 matched.append(c.toGenericString());
             }
@@ -907,11 +907,11 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
     }
 
     /** Kn 入口截获: before 落线程槽(保存旧槽并携带本次候选 Method), after 恢复。 */
-    static class KnCaptureHook extends XC_MethodHook {
+    static class KnCaptureHook extends HookBridge.Callback {
         final java.lang.reflect.Method target;
         KnCaptureHook() { this.target = null; }
         KnCaptureHook(java.lang.reflect.Method target) { this.target = target; }
-        @Override protected void beforeHookedMethod(MethodHookParam param) {
+        @Override protected void before(HookBridge.CallFrame param) {
             if (Boolean.TRUE.equals(KN_REPLAY.get())) return;
             Object[] prev = CURRENT_KN.get();
             Object[] a = param.args;
@@ -923,7 +923,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
                     m });
             KN_SLOT_BACKUP.set(prev);
         }
-        @Override protected void afterHookedMethod(MethodHookParam param) {
+        @Override protected void after(HookBridge.CallFrame param) {
             CURRENT_KN.set(KN_SLOT_BACKUP.get());
             KN_SLOT_BACKUP.remove();
         }
@@ -939,6 +939,7 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
             KnState st = KN_STATE.remove(ch);
             if (st != null && !st.pendingIds.isEmpty()) {
                 PENDING_READ.remove(ch);   // 重放将覆盖同一批 ids, 兜底缓存一并领走防重复
+                HotReloadSafety.markThread("feishukit-read-replay");
                 new Thread(new ReplayTask(ch, st), "feishukit-read-replay").start();
             } else if (st != null) {
                 synchronized (KN_STATE_LOCK) { KN_STATE.putIfAbsent(ch, st); }   // 空批次放回
@@ -967,8 +968,8 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
     /** 表情回复触发源: CreateReactionRequest(message_id, type) 构造即用户贴了表情 ——
         经 MSG2CH 反查会话后走与回复完全相同的 triggerReply(开窗+认领重放)。
         消息 id 反查不到(过期映射)时不触发 —— 该条已由表情 RPC 自行标读, 其余消息维持未读语义。 */
-    static class ReactionHook extends XC_MethodHook {
-        @Override protected void beforeHookedMethod(MethodHookParam param) {
+    static class ReactionHook extends HookBridge.Callback {
+        @Override protected void before(HookBridge.CallFrame param) {
             try {
                 Object[] a = param.args;
                 if (a.length >= 1 && a[0] instanceof String && !Boolean.TRUE.equals(KN_REPLAY.get())) {
@@ -1128,20 +1129,20 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
         catch (Throwable t) { alog("antiread2: " + READ_REQ_CLASS + " 不存在(版本变了?): " + t); return; }
         // 构造函数参数序(Wire build()): (message_ids[0], channel[1], max_position[2], thread_id[3],
         //   _[4], max_position_badge_count[5], _[6], fold_ids[7], [unknownFields[8]]).
-        XposedBridge.hookAllConstructors(reqc, new ReadReqHook());
+        HookBridge.hookAllConstructors(reqc, "antiread.UpdateMessagesMeReadRequest", new ReadReqHook());
         Diag.once("[fucklark] read-request anchor matched: " + reqc.getName()
                 + " constructors=" + reqc.getDeclaredConstructors().length);
         // 发送开窗: 复刻桌面吾乐吧/Linux —— 纯浏览未读, 回复后才把可视消息标已读。
         for (String sc : SEND_REQ_CLASSES) {
-            try { XposedBridge.hookAllConstructors(cl.loadClass(sc), new SendReqHook());
+            try { HookBridge.hookAllConstructors(cl.loadClass(sc), "antiread.send." + sc, new SendReqHook());
                   alog("antiread2: 发送开窗 hook " + sc);
                   Diag.once("[fucklark] read-window request matched: " + sc); }
             catch (Throwable t) { alog("antiread2: 发送类 " + sc + " 不存在: " + t); }
         }
         // 表情回复触发: CreateReactionRequest(message_id, type) —— 贴表情视同回复, 触发该会话重放。
         try {
-            XposedBridge.hookAllConstructors(cl.loadClass("com.bytedance.lark.pb.im.v1.CreateReactionRequest"),
-                    new ReactionHook());
+            HookBridge.hookAllConstructors(cl.loadClass("com.bytedance.lark.pb.im.v1.CreateReactionRequest"),
+                    "antiread.CreateReactionRequest", new ReactionHook());
             alog("antiread2: 表情回复触发 hook CreateReactionRequest");
             Diag.once("[fucklark] reaction request anchor matched: com.bytedance.lark.pb.im.v1.CreateReactionRequest");
         } catch (Throwable t) {
@@ -1154,16 +1155,16 @@ public class AntiRecall implements IXposedHookLoadPackage, IXposedHookZygoteInit
     }
 
     // 你发消息时开 2.5s 已读窗口(与已读请求同进程/同层, 时间窗区分"被动浏览 vs 回复")。
-    static class SendReqHook extends XC_MethodHook {
-        @Override protected void beforeHookedMethod(MethodHookParam param) {
+    static class SendReqHook extends HookBridge.Callback {
+        @Override protected void before(HookBridge.CallFrame param) {
             String ch = replyChannelId(param.args);
             if (chatKnown(ch)) triggerReply(ch);
         }
     }
 
-    static class ReadReqHook extends XC_MethodHook {
+    static class ReadReqHook extends HookBridge.Callback {
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void before(HookBridge.CallFrame param) {
             // KN_REPLAY 置位 = 本模块正在重放浏览上报, 原样直通(真实 ids 不得再被清空)
             if (Boolean.TRUE.equals(KN_REPLAY.get())) return;
             try {

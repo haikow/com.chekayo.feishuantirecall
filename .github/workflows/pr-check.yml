@@ -1,7 +1,6 @@
-# PR 即时检查: 门禁(pr_gate.sh) + 编译验证(临时丢弃型 keystore, 产物不发布)
+# PR 即时检查: 门禁(pr_gate.sh G1-G8) + 同源双变体编译验证(legacy + api102) + DEX 纯净度校验 + 全量单测
 # - 无任何 secrets 依赖; GITHUB_TOKEN 仅只读 + PR 评论
-# - 与本地 ZCode 巡检共用"🤖 自动审查"评论格式(headRefOid 去重), 互不重复
-# 安全: 所有第三方 action 钉完整 commit SHA; 绝不使用 pull_request_target
+# - 安全: 所有第三方 action 钉完整 commit SHA; 绝不使用 pull_request_target
 name: pr-check
 
 on:
@@ -18,14 +17,13 @@ concurrency:
 
 jobs:
   gate:
-    name: 门禁检查
+    name: 门禁检查 (G1-G8)
     runs-on: ubuntu-latest
-    timeout-minutes: 45   # 防卡死长跑(此前 PR#15 出现 1.5h 挂起 run)
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-          # 门禁只需要 scripts/ 与 PR diff, 浅克隆足够
           sparse-checkout: |
             scripts
       - name: Run pr_gate (comment to PR)
@@ -33,14 +31,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          # ubuntu runner 无 `python` 命令别名, pr_gate.sh 用的是 python; 垫一个指向 python3
           mkdir -p "$HOME/.local/bin" && ln -sf "$(command -v python3)" "$HOME/.local/bin/python"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           bash scripts/pr_gate.sh "${{ github.event.pull_request.number }}"
 
   build:
-    name: 编译验证 (unsigned, 不发布)
+    name: 同源双包编译 + 纯净度 + 单测验证
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -49,16 +47,25 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Cache Android SDK & NDK components
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/build-tools/34.0.0
+            /usr/local/lib/android/sdk/platforms/android-34
+            /usr/local/lib/android/sdk/ndk/27.2.12479018
+          key: sdk-bt34-plat34-ndk272
       - name: Install SDK components + NDK
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$SDKM" ] || SDKM="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -1)"
           "$SDKM" "build-tools;34.0.0" "platforms;android-34" "ndk;27.2.12479018" >/dev/null
-      - name: Build (throwaway keystore, artifact never published)
+      - name: Build both legacy (API 82) & api102 (libxposed 102) APKs
         run: |
-          # CI 无私钥: 让 build.sh 自动生成丢弃型 debug keystore, 仅验证可编译可打包
-          ./build.sh
-          test -s feishu-antirecall.apk && echo "BUILD_VERIFY_OK size=$(wc -c < feishu-antirecall.apk | tr -d ' ')"
-      - name: Run unit tests (PR gate + Java recall & archive migration)
+          ./build.sh all
+          test -s feishu-antirecall.apk
+          test -s feishu-antirecall-api102.apk
+          bash scripts/ci/verify_dual_apks.sh feishu-antirecall.apk feishu-antirecall-api102.apk
+      - name: Run unit & regression tests (PR gate + dual-backend Java recall & archive migration)
         run: |
           bash scripts/ci/run_unit_tests.sh

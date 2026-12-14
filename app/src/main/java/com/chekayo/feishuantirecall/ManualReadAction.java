@@ -13,9 +13,6 @@ import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
 
 /**
  * 在宿主原生长按菜单中追加单条回执。
@@ -59,8 +56,8 @@ final class ManualReadAction {
             Diag.once("[fucklark] manual-read menu parse matched: " + parse.toGenericString()
                     + " contextArg=" + entry.contextIndex
                     + " messageGetter=" + messageGetter.toGenericString());
-            XposedBridge.hookMethod(parse, new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
+            HookBridge.hook(parse, "manualread.MessageActionManager.parse", new HookBridge.Callback() {
+                @Override protected void after(HookBridge.CallFrame p) {
                     try {
                         if (!Config.antiread || p.getResult() == null) return;
                         final Object ctx = p.args[entry.contextIndex];
@@ -102,7 +99,7 @@ final class ManualReadAction {
                         if (androidContext == null) throw new IllegalStateException("菜单 Context 不可用");
                         Object item = createItem(cl, original.get(0).getClass(), androidContext, new Runnable() {
                             @Override public void run() {
-                                try { XposedHelpers.callMethod(ctx, "dismiss"); } catch (Throwable ignored) {}
+                                try { Reflect.callMethod(ctx, "dismiss"); } catch (Throwable ignored) {}
                                 mark(message, account, chat, id);
                             }
                         });
@@ -183,14 +180,14 @@ final class ManualReadAction {
                     || RecallMessages.messageRecalled(message)
                     || isPreMessage(message)) return false;
             // 普通会话消息支持；话题内的回执语义未验证，不能用整段话题位置代替单条。
-            Object thread = XposedHelpers.callMethod(message, "getThreadId");
+            Object thread = Reflect.callMethod(message, "getThreadId");
             if (thread != null && !thread.toString().isEmpty() && !"0".equals(thread.toString())) return false;
             return RecallMessages.positive(id) > 0 && RecallMessages.positive(chat) > 0;
         } catch (Throwable ignored) { return false; }
     }
 
     private static boolean isPreMessage(Object message) {
-        try { return Boolean.TRUE.equals(XposedHelpers.callMethod(message, "isPreMessage")); }
+        try { return Boolean.TRUE.equals(Reflect.callMethod(message, "isPreMessage")); }
         catch (Throwable ignored) { return false; }
     }
 
@@ -311,6 +308,7 @@ final class ManualReadAction {
         if (send == null || template == null) { notice("尚未捕获此会话的已读请求，请重新进入聊天后重试"); return; }
         final String key = account + ":" + chat + ":" + id;
         if (!IN_FLIGHT.add(key)) return;
+        HotReloadSafety.markThread("feishukit-manual-read");
         new Thread(new Runnable() {
             @Override public void run() {
                 Boolean previous = AntiRecall.KN_REPLAY.get();
@@ -357,7 +355,7 @@ final class ManualReadAction {
     private static String text(Object message, String getter) {
         if ("getId".equals(getter) || "getChatId".equals(getter))
             return RecallMessages.messageText(message, getter, "");
-        return String.valueOf(XposedHelpers.callMethod(message, getter));
+        return String.valueOf(Reflect.callMethod(message, getter));
     }
     private static Object channelOf(Object packet) throws Exception {
         for (java.lang.reflect.Field field : packet.getClass().getDeclaredFields()) {

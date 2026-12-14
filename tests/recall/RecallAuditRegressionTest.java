@@ -2,6 +2,7 @@ package com.chekayo.feishuantirecall;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Member;
 import java.lang.reflect.Method;
 import java.util.*;
 import java.util.concurrent.*;
@@ -9,7 +10,10 @@ import java.util.concurrent.*;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 
-/** Initialization and UI-thread IO probes using legacy XposedBridge API 82 production installers/stores. */
+/**
+ * Initialization, UI-thread IO, and dual-flavor HookBridge (Legacy API 82 + Modern Interceptor Chain)
+ * probes using production installers and stores.
+ */
 public final class RecallAuditRegressionTest {
     static int checks, passportReads;
     static String uid = "1001";
@@ -61,8 +65,62 @@ public final class RecallAuditRegressionTest {
         }
     }
 
-    static void startupAndThread() throws Throwable {
+    static RecallBehaviorTest.HookCall runLegacyXcHook(XC_MethodHook hook, Object receiver, Object[] args, Object originalResult) throws Throwable {
+        RecallBehaviorTest.HookCall call = new RecallBehaviorTest.HookCall();
+        XC_MethodHook.MethodHookParam param = new XC_MethodHook.MethodHookParam();
+        param.thisObject = receiver;
+        param.args = args == null ? new Object[0] : args;
+        hook.invokeBefore(param);
+        if (!param.returnEarly) {
+            call.proceedCount = 1;
+            param.setResult(originalResult);
+            param.returnEarly = false;
+            hook.invokeAfter(param);
+        }
+        call.result = param.getResult();
+        return call;
+    }
+
+    /** Simulates API 102 around-interceptor Chain execution against HookBridge.Callback. */
+    static final class SimulatedApi102Backend implements HookBridge.Backend {
+        final Map<Member, HookBridge.Callback> hooks = new ConcurrentHashMap<Member, HookBridge.Callback>();
+        @Override public String flavor() { return "api102-sim"; }
+        @Override public void log(int priority, String tag, String message, Throwable t) {}
+        @Override public HookBridge.Unhook installHook(final Member target, String key, String id, HookBridge.Callback cb) {
+            hooks.put(target, cb);
+            return new HookBridge.Unhook() {
+                @Override public void unhook() { hooks.remove(target); }
+            };
+        }
+        RecallBehaviorTest.HookCall invokeChain(Member target, Object receiver, Object[] args, Object originalResult) throws Throwable {
+            HookBridge.Callback cb = hooks.get(target);
+            RecallBehaviorTest.HookCall call = new RecallBehaviorTest.HookCall();
+            Object[] rawArgs = args == null ? new Object[0] : args.clone();
+            HookBridge.CallFrame frame = new HookBridge.CallFrame(target, receiver, rawArgs);
+            call.frame = frame;
+            cb.invokeBefore(frame);
+            if (frame.isReturnEarly()) {
+                if (frame.hasThrowable()) throw frame.getThrowable();
+                call.result = frame.getResult();
+                return call;
+            }
+            call.proceedCount = 1;
+            frame.setNormalResult(originalResult);
+            cb.invokeAfter(frame);
+            if (frame.hasThrowable()) throw frame.getThrowable();
+            call.result = frame.getResult();
+            return call;
+        }
+    }
+
+    static void startupAndThreadLegacyBackend() throws Throwable {
         XposedBridge.clearHooks();
+        HookBridge.resetForTest();
+        RecallMessages.resetHooksForTest();
+        HookBridge.setBackend(LegacyHookBackend.INSTANCE);
+        passportReads = 0;
+        uid = "1001";
+
         HostLoader loader = new HostLoader();
         RecallMessages.accountReader = null;
         RecallMessages.applicationReady = false;
@@ -71,7 +129,6 @@ public final class RecallAuditRegressionTest {
         String prevModulePath = AntiRecall.MODULE_PATH;
         boolean prevNativeStarted = AntiRecall.NATIVE_STARTED;
         try {
-            // Simulate missing module path so startNative() fails safely inside installRecall.
             AntiRecall.MODULE_PATH = null;
             AntiRecall.NATIVE_STARTED = false;
             AntiRecall.installRecall(loader);
@@ -87,12 +144,11 @@ public final class RecallAuditRegressionTest {
             RecallMessages.prepare(other);
             Method contentGetter = RecallBehaviorTest.Message.class.getMethod("getContent");
             XC_MethodHook contentHook = XposedBridge.HOOKS.get(contentGetter);
-            check(contentHook != null, "dynamic message content getter hook installed on first model");
+            check(contentHook != null, "dynamic message content getter hook installed on first model (legacy)");
             other.recall();
-            // Exercise the real installed content-getter after-hook to verify Java fallback after native failure.
-            RecallBehaviorTest.HookCall getterCall = RecallBehaviorTest.runHook(contentHook, other, new Object[0], other.getContent());
+            RecallBehaviorTest.HookCall getterCall = runLegacyXcHook(contentHook, other, new Object[0], other.getContent());
             check(getterCall.result == content && other.content == content && !other.isRecalled(),
-                    "real installation keeps Java fallback alive after native failure");
+                    "real installation keeps Java fallback alive after native failure (legacy)");
 
             RecallBehaviorTest.Message self = new RecallBehaviorTest.Message();
             self.id = "61"; self.sender = uid; self.self = true;
@@ -104,12 +160,12 @@ public final class RecallAuditRegressionTest {
                 XC_MethodHook hook = XposedBridge.HOOKS.get(method);
                 check(hook != null, "thread entry installed despite native failure: " + name);
                 ThreadModel receiver = new ThreadModel();
-                RecallBehaviorTest.HookCall normal = RecallBehaviorTest.runHook(hook, receiver, new Object[]{"70", "60"}, null);
+                RecallBehaviorTest.HookCall normal = runLegacyXcHook(hook, receiver, new Object[]{"70", "60"}, null);
                 check(normal.proceedCount == 1, "ordinary thread reaction proceeds once; reactionType is not messageId");
-                RecallBehaviorTest.HookCall recalled = RecallBehaviorTest.runHook(hook, receiver, new Object[]{"60", "OK"}, null);
+                RecallBehaviorTest.HookCall recalled = runLegacyXcHook(hook, receiver, new Object[]{"60", "OK"}, null);
                 check(recalled.proceedCount == 0, "thread reaction blocks before request and read receipt side effects");
                 uid = "3003";
-                RecallBehaviorTest.HookCall switched = RecallBehaviorTest.runHook(hook, receiver, new Object[]{"60", "OK"}, null);
+                RecallBehaviorTest.HookCall switched = runLegacyXcHook(hook, receiver, new Object[]{"60", "OK"}, null);
                 check(switched.proceedCount == 1, "thread reaction account isolation");
                 uid = "1001";
             }
@@ -119,6 +175,60 @@ public final class RecallAuditRegressionTest {
                     "thread translation stale click uses captured model, not recycled anchor");
             check(!target.blocked(new CapturedClick(self), Collections.emptyList()),
                     "ordinary thread translation click unaffected");
+        } finally {
+            AntiRecall.MODULE_PATH = prevModulePath;
+            AntiRecall.NATIVE_STARTED = prevNativeStarted;
+            RecallMessages.markerStore.closeForTest();
+            RecallBehaviorTest.deleteTree(markerDir);
+        }
+    }
+
+    static void startupAndBridgeParityApi102() throws Throwable {
+        HookBridge.resetForTest();
+        RecallMessages.resetHooksForTest();
+        SimulatedApi102Backend api102 = new SimulatedApi102Backend();
+        HookBridge.setBackend(api102);
+        uid = "1001";
+
+        HostLoader loader = new HostLoader();
+        File markerDir = new File("build/recall-audit-api102-" + System.nanoTime());
+        RecallMessages.markerStore = new RecallMarkStore(markerDir);
+        String prevModulePath = AntiRecall.MODULE_PATH;
+        boolean prevNativeStarted = AntiRecall.NATIVE_STARTED;
+        try {
+            AntiRecall.MODULE_PATH = null;
+            AntiRecall.NATIVE_STARTED = false;
+            AntiRecall.installRecall(loader);
+            RecallMessages.applicationReady = true;
+            Config.antirecall = true;
+
+            RecallBehaviorTest.Message other = new RecallBehaviorTest.Message(); other.id = "88";
+            Object content = other.content;
+            RecallMessages.prepare(other);
+            Method contentGetter = RecallBehaviorTest.Message.class.getMethod("getContent");
+            check(api102.hooks.containsKey(contentGetter), "api102 backend installs dynamic content getter hook");
+            other.recall();
+            RecallBehaviorTest.HookCall getterCall = api102.invokeChain(contentGetter, other, new Object[0], other.getContent());
+            check(getterCall.result == content && !other.isRecalled(), "api102 chain restores recalled message identically");
+
+            Method addReaction = ThreadModel.class.getMethod("addReaction", String.class, String.class);
+            ThreadModel receiver = new ThreadModel();
+            RecallBehaviorTest.HookCall blocked = api102.invokeChain(addReaction, receiver, new Object[]{"88", "OK"}, null);
+            check(blocked.proceedCount == 0, "api102 chain short-circuits blocked reaction");
+
+            // Verify HookBridge idempotency and ID conflict detection (Audit F5)
+            Method m1 = Object.class.getMethod("toString");
+            Method m2 = Object.class.getMethod("hashCode");
+            HookBridge.Callback noop = new HookBridge.Callback() {};
+            check(HookBridge.hook(m1, "test.idempotent", noop), "first HookBridge install returns true");
+            check(!HookBridge.hook(m1, "test.idempotent", noop), "duplicate HookBridge install returns false without error");
+            boolean conflictCaught = false;
+            try {
+                HookBridge.hook(m2, "test.idempotent", noop);
+            } catch (IllegalStateException expected) {
+                conflictCaught = true;
+            }
+            check(conflictCaught, "HookBridge detects logicalId target conflict (Audit F5)");
         } finally {
             AntiRecall.MODULE_PATH = prevModulePath;
             AntiRecall.NATIVE_STARTED = prevNativeStarted;
@@ -176,8 +286,9 @@ public final class RecallAuditRegressionTest {
     }
 
     public static void main(String[] args) throws Throwable {
-        startupAndThread();
+        startupAndThreadLegacyBackend();
+        startupAndBridgeParityApi102();
         asynchronousStore();
-        System.out.println("PASS: " + checks + " recall audit regression checks");
+        System.out.println("PASS: " + checks + " recall audit & dual-bridge regression checks");
     }
 }

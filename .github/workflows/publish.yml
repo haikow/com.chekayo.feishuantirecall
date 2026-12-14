@@ -1,19 +1,14 @@
-# 统一发布 bot: push tag(<vc>-<vn> 或 <vc>-<vn>-api102) → 构建+签名+四渠道发布 全自动
+# 统一发布 bot: push tag(<vc>-<vn> 或 <vc>-<vn>-api102) → 同源双变体构建+签名+纯净度校验+单测+三端发布 全自动
 #
-# ⚠️ 私钥风险声明(2026-10 维护者决策):
-#   本 workflow 使用存于 GitHub Secrets 的签名私钥(KEYSTORE_BASE64)。私钥上云后,
-#   GitHub 账号/PAT/恶意 workflow 任一失守 = 攻击者可签出通过模块防篡改校验(EXPECTED_SIG
-#   钉指纹)的"官方更新"。此 key 无法更换(换了老用户断升级)。缓解措施:
-#     1. secrets 挂 Environment 'production',部署策略仅允许 refs/tags/*(PR 永远拿不到)
-#     2. 触发仅为 tag push(需仓库写权限)与手动手动 workflow_dispatch
-#     3. 不使用 pull_request_target; 第三方 action 全部钉 commit SHA
-#     4. 每 job 显式最小 permissions
-#   回退: 删除 secrets + 删除本 workflow → 恢复本地流水线(仓库 scripts/ 仍保留全流程)。
+# 安全约束:
+#   1. secrets 挂 Environment 'production', 部署策略仅允许 refs/tags/* (外部 PR 永远拿不到)
+#   2. 触发仅为 tag push(需仓库写权限)与手动 workflow_dispatch
+#   3. 不使用 pull_request_target; 第三方 action 全部钉 commit SHA; 显式最小 permissions
 #
-# 双线规则:
-#   tag 无 -api102 → 稳定版: 构建 tag(legacy) + 迁移分支尖端(api102), 主仓库双包 Release,
-#                     市场仓库稳定版单包 + version.json 回写; api102 prerelease 不动
-#   tag 含 -api102 → 预览版: 仅构建该 tag(api102), 双仓库 prerelease, 不动稳定版/置顶
+# 同源双包规则:
+#   tag 无 -api102 → 稳定版发版: 同源一次编译 native .so 并同时签出 legacy(vc) + api102(1000+vc) 双包
+#                     （任一变体编译/验签/纯净度/单测失败即硬性中止，绝不静默发残包）
+#   tag 含 -api102 → 仅构建并发布 api102 预览版包
 name: publish
 
 on:
@@ -22,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '要发布的 tag (如 34-1.8.12)'
+        description: '要发布的 tag (如 42-1.8.20)'
         required: true
       dry_run:
         description: '演练模式(不真发布)'
@@ -33,14 +28,14 @@ permissions: {}
 
 jobs:
   publish:
-    name: 构建签名并发布
+    name: 同源双包构建签名并三端发布
     runs-on: ubuntu-latest
-    timeout-minutes: 45   # 防卡死长跑(此前 PR#15 出现 1.5h 挂起 run)
+    timeout-minutes: 30
     environment: production
     permissions:
-      contents: write      # Release/资产/版本文件回写
-      id-token: write      # 构建出处证明(attest)签名
-      attestations: write  # 写入 attestation
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: 解析 tag 与目标线
         id: meta
@@ -51,24 +46,19 @@ jobs:
             *)        LINE=legacy ;;
           esac
           VC="${TAG%%-*}"; VN="${TAG#*-}"
+          BASE_VN="${VN%-api102}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "vc=$VC"     >> "$GITHUB_OUTPUT"
-          echo "vn=$VN"     >> "$GITHUB_OUTPUT"
+          echo "vc=$VC" >> "$GITHUB_OUTPUT"
+          echo "vn=$VN" >> "$GITHUB_OUTPUT"
+          echo "base_vn=$BASE_VN" >> "$GITHUB_OUTPUT"
           echo "line=$LINE" >> "$GITHUB_OUTPUT"
           echo "TAG=$TAG VC=$VC VN=$VN LINE=$LINE"
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ steps.meta.outputs.tag }}
-          fetch-depth: 0    # 稳定版需同时取迁移分支尖端构建 api102 包
-          persist-credentials: false   # 后续步骤不留 git 凭据, 压缩脚本注入后的凭据窃取面
-
-      - name: Materialize api102 version info
-        if: steps.meta.outputs.line == 'api102'
-        run: |
-          # api102 tag 检出的是迁移分支(其 version.json 为 legacy 内容); 版本与更新说明以 main 的 version-api102.json 为准
-          git show origin/main:version-api102.json > version.json
-          cat version.json | head -4
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
         with: { distribution: temurin, java-version: '17' }
@@ -86,7 +76,6 @@ jobs:
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$SDKM" ] || SDKM="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -1)"
-          echo "sdkmanager = $SDKM"
           "$SDKM" "build-tools;34.0.0" "platforms;android-34" "ndk;27.2.12479018" >/dev/null
 
       - name: Decode signing key
@@ -95,23 +84,21 @@ jobs:
           chmod 600 /tmp/release.keystore
           echo "KEYSTORE=/tmp/release.keystore" >> "$GITHUB_ENV"
 
-      - name: Build legacy + api102 packages
+      - name: Build & verify signed legacy + api102 packages (fail-closed)
         env:
           EXPECT_SIG: 0cc1410f036279be41e112726687480a92e9f0a3bb5bfae09c9a23c4a764ccfd
         run: |
-          # 引导兜底: 老 tag 的树里可能没有 scripts/ci(晚于 tag 创建), 从 main 覆盖拉取最新 CI 脚本
-          git checkout origin/main -- scripts/ci 2>/dev/null || echo "scripts/ci already in tag tree"
           mkdir -p dist
           if [ "${{ steps.meta.outputs.line }}" = legacy ]; then
-            bash scripts/ci/build_and_verify.sh "$GITHUB_WORKSPACE" "$EXPECT_SIG" "dist/feishukit-${{ steps.meta.outputs.vn }}-legacy.apk"
-            git worktree add /tmp/wt-api102 origin/libxposed-api-102-migration
-            cp scripts/ci/build_and_verify.sh /tmp/wt-api102/ 2>/dev/null || true
-            API102_VN="$(grep -o 'versionName="[^"]*"' /tmp/wt-api102/app/src/main/AndroidManifest.xml | head -1 | cut -d'"' -f2)"
-            bash /tmp/wt-api102/build_and_verify.sh /tmp/wt-api102 "$EXPECT_SIG" "$GITHUB_WORKSPACE/dist/feishukit-${API102_VN}.apk" || { echo "api102 build failed (preexisting) — 继续仅发 legacy"; }
+            LEGACY_OUT="dist/feishukit-${{ steps.meta.outputs.base_vn }}-legacy.apk"
+            API102_OUT="dist/feishukit-${{ steps.meta.outputs.base_vn }}-api102.apk"
+            bash scripts/ci/build_and_verify.sh "$GITHUB_WORKSPACE" "$EXPECT_SIG" "$LEGACY_OUT" "$API102_OUT"
+            bash scripts/ci/verify_dual_apks.sh "$LEGACY_OUT" "$API102_OUT"
           else
-            bash scripts/ci/build_and_verify.sh "$GITHUB_WORKSPACE" "$EXPECT_SIG" "dist/feishukit-${{ steps.meta.outputs.vn }}.apk"
+            API102_OUT="dist/feishukit-${{ steps.meta.outputs.vn }}.apk"
+            FLAVOR=api102 bash scripts/ci/build_and_verify.sh "$GITHUB_WORKSPACE" "$EXPECT_SIG" "$API102_OUT"
           fi
-          ls -la dist/
+          ls -lh dist/
 
       - name: Run unit & regression tests before 3-channel publish
         run: |
@@ -162,8 +149,8 @@ jobs:
         run: |
           bash scripts/ci/gen_tg_notes.sh "${{ steps.meta.outputs.tag }}" > dist/tg_announce.html
           if [ "${{ steps.meta.outputs.line }}" = legacy ]; then
-            L=$(ls dist/feishukit-*-legacy.apk); A=$(ls dist/feishukit-*-api102.apk 2>/dev/null || echo -)
-            bash scripts/ci/tg_publish.sh "$L" "${A:--}" dist/tg_announce.html
+            L=$(ls dist/feishukit-*-legacy.apk); A=$(ls dist/feishukit-*-api102.apk)
+            bash scripts/ci/tg_publish.sh "$L" "$A" dist/tg_announce.html
           else
             bash scripts/ci/tg_publish.sh "$(ls dist/feishukit-*.apk)" - dist/tg_announce.html
           fi
@@ -176,4 +163,4 @@ jobs:
       - name: Dry-run summary
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
-          echo "DRY-RUN 完成：构建与验签已执行，发布步骤跳过(dry_run=true)"
+          echo "DRY-RUN 完成：同源双包构建、验签、纯净度校验与全量单测已执行，发布步骤跳过(dry_run=true)"

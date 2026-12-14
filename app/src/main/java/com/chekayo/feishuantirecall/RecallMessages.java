@@ -7,10 +7,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-
 /**
  * 防撤回的 Java 层身份索引与原文兜底。
  * 消息的唯一键始终是「账号:会话:消息」；仅他人且身份明确的原文才进入有上限的缓存。
@@ -150,7 +146,7 @@ final class RecallMessages {
         } catch (Throwable ignored) {}
     }
     static String value(Object object, String getter) throws Throwable {
-        Object value = XposedHelpers.callMethod(object, getter);
+        Object value = Reflect.callMethod(object, getter);
         return value == null ? "" : String.valueOf(value);
     }
 
@@ -215,13 +211,13 @@ final class RecallMessages {
         try { sender = senderId(message, uid, chat, id); }
         catch (Throwable ignored) { sender = ""; }
         if (positive(sender) > 0) return uid.equals(sender);
-        try { return Boolean.TRUE.equals(XposedHelpers.callMethod(message, "isFromMe")); }
+        try { return Boolean.TRUE.equals(Reflect.callMethod(message, "isFromMe")); }
         catch (Throwable ignored) { return false; }
     }
 
     /** 判断撤回状态；状态枚举必须同时包含 NORMAL 和 RECALL/DELETED 语义才接受。 */
     static boolean messageRecalled(Object message) {
-        try { return Boolean.TRUE.equals(XposedHelpers.callMethod(message, "isRecalled")); }
+        try { return Boolean.TRUE.equals(Reflect.callMethod(message, "isRecalled")); }
         catch (Throwable ignored) {}
         try {
             Object status = messageStatus(message);
@@ -235,7 +231,7 @@ final class RecallMessages {
 
     /** 读取消息内容；语义 getter 缺失时只接受唯一的 content 命名 getter。 */
     static Object messageContent(Object message) {
-        try { return XposedHelpers.callMethod(message, "getContent"); }
+        try { return Reflect.callMethod(message, "getContent"); }
         catch (Throwable ignored) {}
         Method discovered = findContentGetter(message.getClass());
         if (discovered != null) try { return discovered.invoke(message); }
@@ -253,7 +249,7 @@ final class RecallMessages {
 
     /** 解析状态 getter；枚举必须具备 NORMAL 与撤回语义，避免误选其他枚举字段。 */
     static Object messageStatus(Object message) throws Throwable {
-        try { return XposedHelpers.callMethod(message, "getStatus"); }
+        try { return Reflect.callMethod(message, "getStatus"); }
         catch (Throwable ignored) {}
         Method found = null;
         for (Method method : message.getClass().getMethods()) {
@@ -288,7 +284,7 @@ final class RecallMessages {
     }
 
     static void restoreMessage(Object message, Object content) throws Throwable {
-        try { XposedHelpers.callMethod(message, "setMessageContent", content); }
+        try { Reflect.callMethod(message, "setMessageContent", content); }
         catch (Throwable ignored) {
             Method found = null;
             for (Method method : message.getClass().getMethods()) {
@@ -305,7 +301,7 @@ final class RecallMessages {
     }
 
     static void restoreStatus(Object message, Object normal) throws Throwable {
-        try { XposedHelpers.callMethod(message, "setStatus", normal); }
+        try { Reflect.callMethod(message, "setStatus", normal); }
         catch (Throwable ignored) {
             Method found = null;
             for (Method method : message.getClass().getMethods()) {
@@ -342,6 +338,7 @@ final class RecallMessages {
         catch (Throwable ignored) { return false; }
     }
     static void clear() { synchronized (contents) { contents.clear(); } }
+    static void resetHooksForTest() { CONTENT_HOOKS.clear(); clear(); }
     /** 部分宿主动作只有消息 ID：只供操作守卫兜底，气泡仍要求完整会话 ID。 */
     static boolean markedMessage(String uid, String id) {
         if (positive(uid) == 0 || positive(id) == 0) return false;
@@ -388,8 +385,9 @@ final class RecallMessages {
             return;
         }
         try {
-            XposedBridge.hookMethod(getter, new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam param) {
+            HookBridge.hook(getter, "recall.content." + getter.getDeclaringClass().getName() + "#" + getter.getName(),
+                    new HookBridge.Callback() {
+                @Override protected void after(HookBridge.CallFrame param) {
                     Object content = param.getResult();
                     Object restored = prepareContent(param.thisObject, content);
                     if (restored != content) param.setResult(restored);
@@ -544,7 +542,7 @@ final class RecallMessages {
             if (positive(sender) > 0) {
                 fromMe = uid.equals(sender);
             } else {
-                try { fromMe = Boolean.TRUE.equals(XposedHelpers.callMethod(message, "isFromMe")); }
+                try { fromMe = Boolean.TRUE.equals(Reflect.callMethod(message, "isFromMe")); }
                 catch (Throwable ignored) { fromMe = false; }
             }
             if (fromMe || positive(sender) == 0) {

@@ -1,0 +1,11 @@
+id=com.chekayo.feishuantirecall
+name=FeishuKit
+version=__API102_VN__
+versionCode=__API102_VC__
+author=haikow
+description=FeishuKit：防撤回 / 已读控制 / 组织档案。独立 App 管理设置，宿主进程执行 Hook。
+minApiVersion=102
+targetApiVersion=102
+staticScope=false
+exceptionMode=protective
+autoHotReload=true

@@ -21,11 +21,14 @@
 4. **落地**：把新偏移 / 新混淆符号写进对应 hook（`native/jni/` 或 `app/.../*.java`），做**版本自适应**（按 `versionCode` 分支，别写死一个版本）。
 5. **验证矩阵**：注明你测过的飞书版本号 + 设备 / Android 版本，PR 描述里贴上。
 
-## 代码规范
+## 代码与构建规范（单主干同源双变体）
 
-- 保持现有风格；注释可中文。
-- 新功能优先做成**按版本自适应**，不要为单一版本写死。
-- 逆向结论 / 踩坑复盘欢迎补进对应的 `*.md`，方便下一个人跟版本。
+- 本仓库已在单主干上同时产出 **Legacy (Xposed API 82)** 与 **Modern (libxposed API 102)** 双变体包：
+  - `app/src/main/java`：全部公共业务代码，**禁止直接 `import de.robv.*` 或 `import io.github.libxposed.*`**，请统一调用框架中立的 `HookBridge` 与 `Reflect`。
+  - `app/src/legacy` / `app/src/api102`：仅放两套 Xposed 入口与极薄后端适配层。
+- **PR 无需修改版本号**：提功能或修复 PR 时请**不要**修改 `AndroidManifest.xml` / `version*.json` 等版本号文件（避免多个 PR 并行冲突），维护者会在发版时通过脚本统一递增双变体版本号。
+- 保持现有代码风格；注释可中文；新功能优先做成**按签名/类型自适应**，不要为单一飞书版本写死混淆名。
+- 提 PR 前请在本地执行：`./build.sh all && bash scripts/ci/verify_dual_apks.sh && bash scripts/ci/run_unit_tests.sh`。
 
 ## 提交
 

@@ -6,10 +6,6 @@ import android.widget.TextView;
 
 import java.util.concurrent.CopyOnWriteArrayList;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-
 /**
  * 集中管理高频 Android View 框架 Hook，避免多个功能模块重复挂接同一热路径方法。
  *
@@ -45,9 +41,6 @@ public final class ViewHookHub {
     private static volatile boolean setVisibilityHooked;
     private static volatile boolean addViewHooked;
 
-    private static final ThreadLocal<XC_MethodHook.MethodHookParam> BLOCKED_ADD_VIEW =
-            new ThreadLocal<XC_MethodHook.MethodHookParam>();
-
     public static void addSetTextListener(SetTextListener listener) {
         if (listener == null) return;
         SET_TEXT_LISTENERS.addIfAbsent(listener);
@@ -71,12 +64,13 @@ public final class ViewHookHub {
         synchronized (ViewHookHub.class) {
             if (setTextHooked) return;
             try {
-                XposedHelpers.findAndHookMethod(TextView.class, "setText",
-                        CharSequence.class, TextView.BufferType.class, new SetTextHook());
+                HookBridge.hookMethod(TextView.class, "setText",
+                        new Class<?>[]{CharSequence.class, TextView.BufferType.class},
+                        "viewhub.TextView.setText", new SetTextHook());
                 setTextHooked = true;
-                XposedBridge.log("[fucklark] ViewHookHub: TextView.setText 已集中 hook");
+                HookBridge.log("[fucklark] ViewHookHub: TextView.setText 已集中 hook");
             } catch (Throwable t) {
-                XposedBridge.log("[fucklark] ViewHookHub: TextView.setText hook failed: " + t);
+                HookBridge.log("[fucklark] ViewHookHub: TextView.setText hook failed: " + t);
             }
         }
     }
@@ -86,12 +80,13 @@ public final class ViewHookHub {
         synchronized (ViewHookHub.class) {
             if (setVisibilityHooked) return;
             try {
-                XposedHelpers.findAndHookMethod(View.class, "setVisibility",
-                        int.class, new SetVisibilityHook());
+                HookBridge.hookMethod(View.class, "setVisibility",
+                        new Class<?>[]{int.class},
+                        "viewhub.View.setVisibility", new SetVisibilityHook());
                 setVisibilityHooked = true;
-                XposedBridge.log("[fucklark] ViewHookHub: View.setVisibility 已集中 hook");
+                HookBridge.log("[fucklark] ViewHookHub: View.setVisibility 已集中 hook");
             } catch (Throwable t) {
-                XposedBridge.log("[fucklark] ViewHookHub: View.setVisibility hook failed: " + t);
+                HookBridge.log("[fucklark] ViewHookHub: View.setVisibility hook failed: " + t);
             }
         }
     }
@@ -101,20 +96,21 @@ public final class ViewHookHub {
         synchronized (ViewHookHub.class) {
             if (addViewHooked) return;
             try {
-                XposedHelpers.findAndHookMethod(ViewGroup.class, "addView",
-                        View.class, int.class, ViewGroup.LayoutParams.class, new AddViewHook());
+                HookBridge.hookMethod(ViewGroup.class, "addView",
+                        new Class<?>[]{View.class, int.class, ViewGroup.LayoutParams.class},
+                        "viewhub.ViewGroup.addView", new AddViewHook());
                 addViewHooked = true;
-                XposedBridge.log("[fucklark] ViewHookHub: ViewGroup.addView 已集中 hook");
+                HookBridge.log("[fucklark] ViewHookHub: ViewGroup.addView 已集中 hook");
             } catch (Throwable t) {
-                XposedBridge.log("[fucklark] ViewHookHub: ViewGroup.addView hook failed: " + t);
+                HookBridge.log("[fucklark] ViewHookHub: ViewGroup.addView hook failed: " + t);
             }
         }
     }
 
-    private static final class SetTextHook extends XC_MethodHook {
-        @Override protected void afterHookedMethod(MethodHookParam p) {
+    private static final class SetTextHook extends HookBridge.Callback {
+        @Override protected void after(HookBridge.CallFrame p) {
             if (!(p.thisObject instanceof TextView)) return;
-            CharSequence text = (p.args != null && p.args.length > 0 && p.args[0] instanceof CharSequence)
+            CharSequence text = (p.args.length > 0 && p.args[0] instanceof CharSequence)
                     ? (CharSequence) p.args[0] : null;
             TextView tv = (TextView) p.thisObject;
             for (SetTextListener listener : SET_TEXT_LISTENERS) {
@@ -125,9 +121,9 @@ public final class ViewHookHub {
         }
     }
 
-    private static final class SetVisibilityHook extends XC_MethodHook {
-        @Override protected void beforeHookedMethod(MethodHookParam p) {
-            if (!(p.thisObject instanceof View) || p.args == null || p.args.length == 0
+    private static final class SetVisibilityHook extends HookBridge.Callback {
+        @Override protected void before(HookBridge.CallFrame p) {
+            if (!(p.thisObject instanceof View) || p.args.length == 0
                     || !(p.args[0] instanceof Integer)) return;
             View view = (View) p.thisObject;
             int orig = ((Integer) p.args[0]).intValue();
@@ -143,16 +139,15 @@ public final class ViewHookHub {
         }
     }
 
-    private static final class AddViewHook extends XC_MethodHook {
-        @Override protected void beforeHookedMethod(MethodHookParam p) {
-            if (!(p.thisObject instanceof ViewGroup) || p.args == null || p.args.length == 0
+    private static final class AddViewHook extends HookBridge.Callback {
+        @Override protected void before(HookBridge.CallFrame p) {
+            if (!(p.thisObject instanceof ViewGroup) || p.args.length == 0
                     || !(p.args[0] instanceof View)) return;
             ViewGroup parent = (ViewGroup) p.thisObject;
             View child = (View) p.args[0];
             for (AddViewListener listener : ADD_VIEW_LISTENERS) {
                 try {
                     if (listener.beforeAddView(parent, child)) {
-                        BLOCKED_ADD_VIEW.set(p);
                         p.setResult(null);
                         return;
                     }
@@ -160,12 +155,9 @@ public final class ViewHookHub {
             }
         }
 
-        @Override protected void afterHookedMethod(MethodHookParam p) {
-            if (BLOCKED_ADD_VIEW.get() == p) {
-                BLOCKED_ADD_VIEW.remove();
-                return;
-            }
-            if (!(p.thisObject instanceof ViewGroup) || p.args == null || p.args.length == 0
+        @Override protected void after(HookBridge.CallFrame p) {
+            if (p.isReturnEarly()) return;
+            if (!(p.thisObject instanceof ViewGroup) || p.args.length == 0
                     || !(p.args[0] instanceof View)) return;
             ViewGroup parent = (ViewGroup) p.thisObject;
             View child = (View) p.args[0];

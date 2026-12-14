@@ -802,7 +802,13 @@ public final class ArchiveMigrationRegressionTest {
         // 1. Android 11+ package visibility for customized/white-label Feishu packages (Issue #16 Unknown authority)
         String manifest = Config.read(new File("app/src/main/AndroidManifest.xml"));
         check(manifest.contains("android:forceQueryable=\"true\""),
-                "AndroidManifest declares android:forceQueryable=true so customized Feishu can resolve ConfigProvider");
+                "Legacy AndroidManifest declares android:forceQueryable=true so customized Feishu can resolve ConfigProvider");
+        File api102ManifestFile = new File("app/src/api102/AndroidManifest.xml");
+        if (api102ManifestFile.isFile()) {
+            String api102Manifest = Config.read(api102ManifestFile);
+            check(api102Manifest.contains("android:forceQueryable=\"true\""),
+                    "API 102 AndroidManifest declares android:forceQueryable=true");
+        }
 
         // 2. Issue #16 anti-read reply replay: R8-repackaged discoverKn fallback + direct Method slot confirmation
         //    (does NOT rely on StackTraceElement class names, which LSPlant / libxposed API 102 rewrites!)

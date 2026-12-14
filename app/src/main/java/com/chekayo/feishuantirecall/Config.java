@@ -102,12 +102,12 @@ public class Config {
     /** 保存应用级 Context，用于向飞书进程发送配置同步广播。 */
     public static void setContext(Context c) { if (c != null) appContext = c.getApplicationContext(); }
 
-    /** 供 ArchiveSync 等取 Context（可能尚未 setContext，则回落 AndroidAppHelper）。 */
+    /** 供 ArchiveSync 等取 Context（可能尚未 setContext，则回落 ActivityThread.currentApplication）。 */
     static Context appContextForSync() {
         Context c = appContext;
         if (c != null) return c;
         try {
-            Object app = Class.forName("android.app.AndroidAppHelper")
+            Object app = Class.forName("android.app.ActivityThread")
                     .getMethod("currentApplication").invoke(null);
             if (app instanceof Context) {
                 setContext((Context) app);

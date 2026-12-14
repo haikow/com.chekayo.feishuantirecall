@@ -9,10 +9,6 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-
 /**
  * 主页顶部更新横幅 —— 参考 XAuxiliary: 往宿主 MainActivity 内容区(android.R.id.content)顶部注入一条
  * 可点击 / 可关闭的横幅(LinearLayout: 文案占权重 + ✕ 关闭)。有新版时提示, 点击去更新, ✕ 记住忽略该版本。
@@ -28,9 +24,9 @@ public class UpdateBanner {
         if (INSTALLED) return;
         INSTALLED = true;
         try {
-            XposedHelpers.findAndHookMethod("com.ss.android.lark.main.app.MainActivity", cl,
-                    "onResume", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
+            HookBridge.findAndHookMethod("com.ss.android.lark.main.app.MainActivity", cl,
+                    "onResume", new Class<?>[0], "upbanner.MainActivity.onResume", new HookBridge.Callback() {
+                @Override protected void after(HookBridge.CallFrame p) {
                     try {
                         if (!Config.updatebanner || checkedThisRun) return;
                         checkedThisRun = true;
@@ -38,9 +34,9 @@ public class UpdateBanner {
                     } catch (Throwable ignored) {}
                 }
             });
-            XposedBridge.log("[fucklark] 更新横幅: MainActivity.onResume 已 hook (进程 " + AntiRecall.currentProcessName() + ")");
+            HookBridge.log("[fucklark] 更新横幅: MainActivity.onResume 已 hook (进程 " + AntiRecall.currentProcessName() + ")");
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] update banner install failed: " + t);
+            HookBridge.log("[fucklark] update banner install failed: " + t);
         }
     }
 
@@ -66,6 +62,7 @@ public class UpdateBanner {
                 } catch (Throwable ignored) {}
             }
         }, "fucklark-upbanner");
+        HotReloadSafety.markThread("fucklark-upbanner");
         t.setDaemon(true); t.start();
     }
 
@@ -139,7 +136,7 @@ public class UpdateBanner {
             lp.setMargins(marginH, 0, marginH, Ui.dp(act, 68));
             content.addView(bar, lp);
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] show update banner failed: " + t);
+            HookBridge.log("[fucklark] show update banner failed: " + t);
         }
     }
 }

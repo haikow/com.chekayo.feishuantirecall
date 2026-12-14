@@ -9,8 +9,6 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.WeakHashMap;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
 
 /** 消息下方时间：使用绑定模型的 create_time（秒），不解析相对日期文案。 */
 final class MessageTimeDisplay {
@@ -55,6 +53,7 @@ final class MessageTimeDisplay {
         // 早期检查：如果已安装，直接返回，避免创建不必要的线程
         if (installed) return;
 
+        HotReloadSafety.markThread("message-time-anchor");
         Thread scanner = new Thread(new Runnable() {
             @Override public void run() { scanAndInstall(loader); }
         }, "message-time-anchor");
@@ -111,9 +110,9 @@ final class MessageTimeDisplay {
                 if (!dispatches.add(dispatch)) continue;
                 if (dispatch != binding) Diag.w("时间锚点: 使用泛型分发入口 " + dispatch.toGenericString());
                 RecallHooks.hook(dispatch, "message.time.bind." + binding.getDeclaringClass().getName() + binding.getName()
-                        + java.util.Arrays.toString(binding.getParameterTypes()), new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam p) { beforeBind(p.args[0]); }
-                    @Override protected void afterHookedMethod(MethodHookParam p) { afterBind(binding, p.args[0], p.args[1]); }
+                        + java.util.Arrays.toString(binding.getParameterTypes()), new HookBridge.Callback() {
+                    @Override protected void before(HookBridge.CallFrame p) { beforeBind(p.args[0]); }
+                    @Override protected void after(HookBridge.CallFrame p) { afterBind(binding, p.args[0], p.args[1]); }
                 });
             }
             ViewHookHub.addSetVisibilityListener(new ViewHookHub.SetVisibilityListener() {
@@ -130,11 +129,11 @@ final class MessageTimeDisplay {
             installed = true;
             installStatus = "候选已安装 " + bindings.size() + "，等待 time_tv 验证";
             Diag.w("时间锚点: hook 已安装 candidates=" + bindings.size());
-            XposedBridge.log("[fucklark] 消息时间候选 hook 已安装: " + installStatus);
+            HookBridge.log("[fucklark] 消息时间候选 hook 已安装: " + installStatus);
         } catch (Throwable t) {
             installStatus = "扫描失败: " + t.getClass().getSimpleName() + ": " + t.getMessage();
             Diag.w("时间锚点: " + installStatus);
-            XposedBridge.log("[fucklark] 消息时间锚点扫描失败: " + installStatus);
+            HookBridge.log("[fucklark] 消息时间锚点扫描失败: " + installStatus);
         }
     }
 
@@ -285,13 +284,13 @@ final class MessageTimeDisplay {
                     dispatch = method; break;
                 }
             }
-            RecallHooks.hook(dispatch, "message.time.blueprint", new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+            RecallHooks.hook(dispatch, "message.time.blueprint", new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     try { TextView view = access.view(p.thisObject, p.args[1], false);
                         if (view != null) { State state = VIEWS.remove(view); if (state != null) restore(view, state); BLUEPRINT_FORCED.remove(view); }
                     } catch (Throwable ignored) { }
                 }
-                @Override protected void afterHookedMethod(XC_MethodHook.MethodHookParam p) {
+                @Override protected void after(HookBridge.CallFrame p) {
                     if (!Config.messageTimeAlways && !Config.messageTimeFormatting) return;
                     try {
                         boolean exists = access.view(p.thisObject, p.args[1], false) != null;
@@ -447,23 +446,22 @@ final class MessageTimeDisplay {
 
     private static void installTimeClick() {
         try {
-            RecallHooks.hook(View.class.getMethod("performClick"), "message.time.click", new XC_MethodHook() {
-                private final Map<MethodHookParam, MessageTimeLabel.Click> pending =
-                        new WeakHashMap<MethodHookParam, MessageTimeLabel.Click>();
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
+            RecallHooks.hook(View.class.getMethod("performClick"), "message.time.click", new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     if (changing || Looper.myLooper() != Looper.getMainLooper()
                             || !(p.thisObject instanceof TextView)) return;
                     TextView tv = (TextView) p.thisObject;
                     State state = VIEWS.get(tv);
                     if (state == null) return;
                     MessageTimeLabel.Click click = state.beforeClick(tv);
-                    if (click != null) pending.put(p, click);
+                    if (click != null) p.setExtra(click);
                     else if (!state.ownsText(tv)) { VIEWS.remove(tv); restore(tv, state); }
                 }
-                @Override protected void afterHookedMethod(MethodHookParam p) {
+                @Override protected void after(HookBridge.CallFrame p) {
                     if (Looper.myLooper() != Looper.getMainLooper()) return;
-                    MessageTimeLabel.Click before = pending.remove(p);
-                    if (before == null || !(p.thisObject instanceof TextView)) return;
+                    Object extra = p.getExtra();
+                    if (!(extra instanceof MessageTimeLabel.Click) || !(p.thisObject instanceof TextView)) return;
+                    MessageTimeLabel.Click before = (MessageTimeLabel.Click) extra;
                     TextView tv = (TextView) p.thisObject;
                     State state = VIEWS.get(tv);
                     if (state == null || state != before.owner) return;

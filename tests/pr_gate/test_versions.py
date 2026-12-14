@@ -102,6 +102,36 @@ class VersionGateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check(files)
 
+    def test_code_only_pr_without_version_changes_passes(self):
+        code_only = [
+            {"filename": "app/src/main/java/com/chekayo/feishuantirecall/DataViews.java",
+             "patch": "+// UI improvement"},
+            {"filename": JAVA,
+             "patch": "+    static void helper() {}\n+// MODULE_VERSION = \"9.9.9\" in comment ignored"},
+            {"filename": MANIFEST,
+             "patch": '+    android:forceQueryable="true"'},
+        ]
+        res = self.check(code_only, modern=False)
+        self.assertIn("纯代码 PR", res)
+
+    def test_partial_version_bump_still_fails_closed(self):
+        partial = [{"filename": "version.json", "patch": '+  "versionCode": 42,\n+  "versionName": "1.8.20",'}]
+        with self.assertRaisesRegex(ValueError, "缺少必需的版本文件改动"):
+            self.check(partial, modern=False)
+
+    def test_unified_main_validates_derived_api102_json_when_included(self):
+        files = fixture(False) + [
+            {"filename": "version-api102.json",
+             "patch": '+  "versionCode": 1033,\n+  "versionName": "1.8.11-api102",'}
+        ]
+        self.assertIn("33，3 处一致", self.check(files, modern=False))
+        bad_derived = fixture(False) + [
+            {"filename": "version-api102.json",
+             "patch": '+  "versionCode": 1034,\n+  "versionName": "1.8.11-api102",'}
+        ]
+        with self.assertRaisesRegex(ValueError, "version-api102.json"):
+            self.check(bad_derived, modern=False)
+
 
 if __name__ == "__main__":
     unittest.main()

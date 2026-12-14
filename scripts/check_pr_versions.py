@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Fail-closed PR version consistency and monotonic increment validator (G7)."""
+"""Fail-closed PR version consistency and monotonic increment validator (G7).
+
+Supports two valid PR modes:
+1. Code-only PR (recommended for contributors): touches ZERO version declarations
+   (neither Manifest/version*.json/module.prop nor MODULE_VERSION* constants in AntiRecall.java).
+   Passes immediately so multiple contributor PRs never conflict on version numbers.
+2. Release / version-bump PR: touches version declarations; enforces strict consistency across all
+   required locations for the target branch and monotonic increment over all non-draft releases.
+"""
 
 import argparse
 import json
@@ -9,6 +17,7 @@ import sys
 MANIFEST = "app/src/main/AndroidManifest.xml"
 JAVA = "app/src/main/java/com/chekayo/feishuantirecall/AntiRecall.java"
 PROP = "app/src/main/resources/META-INF/xposed/module.prop"
+PROP_UNIFIED = "app/src/api102/resources/META-INF/xposed/module.prop"
 
 CHANNELS = {
     "main": {
@@ -25,11 +34,23 @@ CHANNELS = {
     },
 }
 
+JAVA_VERSION_DECL_RE = re.compile(
+    r"\bMODULE_VERSION(?:_CODE)?\s*="
+)
+
 
 def _added_lines(patch):
     lines = []
     for raw in patch.splitlines():
         if raw.startswith("+") and not raw.startswith("+++"):
+            lines.append(raw[1:])
+    return lines
+
+
+def _removed_lines(patch):
+    lines = []
+    for raw in patch.splitlines():
+        if raw.startswith("-") and not raw.startswith("---"):
             lines.append(raw[1:])
     return lines
 
@@ -80,7 +101,6 @@ def _strip_c_comments(text, strip_hash=False):
 
 def _strip_xml_comments(text):
     cleaned = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
-    # Fail closed on unclosed XML comments.
     if "<!--" in cleaned:
         cleaned = cleaned.split("<!--", 1)[0]
     return cleaned
@@ -118,30 +138,24 @@ def _parse_java(patch, path):
 def _parse_json(patch, path):
     body = _strip_c_comments("\n".join(_added_lines(patch)), strip_hash=True)
     code = int(_single_match(
-        re.compile(r'^\s*"versionCode"\s*:\s*(\d+)\s*[,}]?\s*$', re.MULTILINE),
+        re.compile(r'"versionCode"\s*:\s*(\d+)'),
         body, path, "versionCode",
     ))
     name = _single_match(
-        re.compile(r'^\s*"versionName"\s*:\s*"([^"]+)"\s*[,}]?\s*$', re.MULTILINE),
+        re.compile(r'"versionName"\s*:\s*"([^"]+)"'),
         body, path, "versionName",
     )
     return code, name
 
 
 def _parse_prop(patch, path):
-    active = []
-    for line in _added_lines(patch):
-        stripped = line.lstrip()
-        if not stripped or stripped.startswith(("#", "!", "//", "/*")):
-            continue
-        active.append(line)
-    body = "\n".join(active)
+    body = _strip_c_comments("\n".join(_added_lines(patch)), strip_hash=True)
     code = int(_single_match(
-        re.compile(r"^\s*versionCode\s*=\s*(\d+)\s*$", re.MULTILINE),
+        re.compile(r"(?:^|\n)\s*versionCode\s*=\s*(\d+)\s*(?:$|\n)"),
         body, path, "versionCode",
     ))
     name = _single_match(
-        re.compile(r"^\s*version\s*=\s*([^\s#]+)\s*$", re.MULTILINE),
+        re.compile(r"(?:^|\n)\s*version\s*=\s*([^\s\n]+)\s*(?:$|\n)"),
         body, path, "version",
     )
     return code, name
@@ -154,30 +168,62 @@ def _parse_file(path, patch):
         return _parse_java(patch, path)
     if path in ("version.json", "version-api102.json"):
         return _parse_json(patch, path)
-    if path == PROP:
+    if path in (PROP, PROP_UNIFIED):
         return _parse_prop(patch, path)
-    raise ValueError(f"未知版本文件: {path}")
+    raise ValueError(f"未知版本文件路径: {path}")
+
+
+def _manifest_touches_version(patch):
+    if not isinstance(patch, str):
+        return True
+    changed = "\n".join(_added_lines(patch) + _removed_lines(patch))
+    return bool(re.search(r'\bandroid:version(?:Code|Name)\s*=', changed))
+
+
+def _java_touches_version(patch):
+    if not isinstance(patch, str):
+        return True
+    changed = _strip_c_comments("\n".join(_added_lines(patch) + _removed_lines(patch)))
+    return bool(JAVA_VERSION_DECL_RE.search(changed))
+
+
+def _is_code_only_pr(by_name):
+    version_only_files = {"version.json", "version-api102.json", PROP, PROP_UNIFIED,
+                          "app/src/main/java/com/chekayo/feishuantirecall/ModuleBuild.java"}
+    if any(p in by_name for p in version_only_files):
+        return False
+    if MANIFEST in by_name and _manifest_touches_version(by_name[MANIFEST].get("patch")):
+        return False
+    if JAVA in by_name and _java_touches_version(by_name[JAVA].get("patch")):
+        return False
+    return True
 
 
 def check_versions(files, base_branch, release_tags):
     if base_branch not in CHANNELS:
-        raise ValueError(f"不支持的目标分支/发布线: {base_branch!r}")
+        raise ValueError(f"不支持的目标分支: {base_branch!r}")
     if not isinstance(files, list):
-        raise ValueError("PR 文件列表格式无效")
+        raise ValueError("PR 文件清单格式非法")
     if not isinstance(release_tags, list):
-        raise ValueError("Release tag 列表格式无效")
+        raise ValueError("Release 标签清单格式非法")
 
     channel = CHANNELS[base_branch]
     required = channel["files"]
+    all_version_files = set(required) | {"version.json", "version-api102.json", PROP, PROP_UNIFIED,
+                                         "app/src/main/java/com/chekayo/feishuantirecall/ModuleBuild.java"}
+
     by_name = {}
     for entry in files:
         if not isinstance(entry, dict) or not isinstance(entry.get("filename"), str):
-            raise ValueError("PR 文件条目格式无效")
+            raise ValueError("PR 文件条目缺少 filename")
         fname = entry["filename"]
-        if fname in required:
+        if fname in all_version_files:
             if fname in by_name:
-                raise ValueError(f"PR 文件列表包含重复条目: {fname}")
+                raise ValueError(f"重复的文件条目: {fname}")
             by_name[fname] = entry
+
+    if _is_code_only_pr(by_name):
+        return "未修改版本号（纯代码 PR，由维护者发版时统一递增）"
 
     parsed = {}
     for path in required:
@@ -216,6 +262,17 @@ def check_versions(files, base_branch, release_tags):
         raise ValueError(
             f"versionCode ({version_code}) 必须大于 {channel['label']} 当前最高已发布版本 ({max_released})"
         )
+
+    # On unified main, if version-api102.json is also updated in the same release PR, verify derived parity (1000+vc, vn-api102)
+    if base_branch == "main" and "version-api102.json" in by_name:
+        api_patch = by_name["version-api102.json"].get("patch")
+        if not isinstance(api_patch, str) or not api_patch.strip():
+            raise ValueError("version-api102.json 缺少 patch 内容")
+        api_code, api_name = _parse_json(api_patch, "version-api102.json")
+        if api_code != 1000 + version_code or api_name != f"{version_name}-api102":
+            raise ValueError(
+                f"version-api102.json ({api_code}, {api_name}) 与主版本派生值 ({1000 + version_code}, {version_name}-api102) 不一致"
+            )
 
     return f"{version_name} / {version_code}，{len(required)} 处一致（>{max_released}）"
 

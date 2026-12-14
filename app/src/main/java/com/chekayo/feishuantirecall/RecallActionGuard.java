@@ -10,9 +10,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
 
 /**
  * 已撤回原文只是本地历史，不能继续作为服务端动作的目标。
@@ -26,8 +23,6 @@ final class RecallActionGuard {
             Collections.synchronizedMap(new WeakHashMap<Object, WeakReference<Object>>());
     private static final Map<Object, WeakReference<Object>> swipeMessages =
             Collections.synchronizedMap(new WeakHashMap<Object, WeakReference<Object>>());
-    private static final Map<Object, Object> captureModels =
-            Collections.synchronizedMap(new WeakHashMap<Object, Object>());
 
     // 白名单仅覆盖读取本地内容的动作；新版新增菜单类型默认不对已撤回目标开放。
     static boolean allowedAction(String type) {
@@ -45,7 +40,7 @@ final class RecallActionGuard {
     }
 
     private static Object actionType(Object action) throws Throwable {
-        try { return XposedHelpers.callMethod(action, "getType"); }
+        try { return Reflect.callMethod(action, "getType"); }
         catch (Throwable ignored) {}
         Method found = null;
         for (Method method : action.getClass().getMethods()) {
@@ -84,11 +79,11 @@ final class RecallActionGuard {
         return found;
     }
     interface Target { boolean blocked(Object receiver, java.util.List<Object> args) throws Throwable; }
-    static final class Guard extends XC_MethodHook {
+    static final class Guard extends HookBridge.Callback {
         final Target target;
         final boolean predicate;
         Guard(Target target, boolean predicate) { this.target = target; this.predicate = predicate; }
-        @Override protected void beforeHookedMethod(MethodHookParam param) {
+        @Override protected void before(HookBridge.CallFrame param) {
             // 谓词方法返回 false；void 动作短路为 null，不执行回复/表情等宿主副作用。
             boolean blocked = false;
             try { blocked = target.blocked(param.thisObject, java.util.Arrays.asList(param.args)); }
@@ -180,8 +175,8 @@ final class RecallActionGuard {
         filter.setAccessible(true);
         Diag.once("[fucklark] message-menu filter matched: " + filter.toGenericString()
                 + " messageGetter=" + message.toGenericString());
-        RecallHooks.hook(filter, "recall.menu.policy", new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam param) {
+        RecallHooks.hook(filter, "recall.menu.policy", new HookBridge.Callback() {
+            @Override protected void before(HookBridge.CallFrame param) {
                 Object item = param.args[0], ctx = param.args[1];
                 try {
                     actionContexts.put(item, new WeakReference<Object>(ctx));
@@ -248,8 +243,8 @@ final class RecallActionGuard {
         final Method actionOf = findMethod(captured, cl.loadClass(prefix + "b"));
         Method capture = findMethod(factory, captured, recycler, MotionEvent.class,
                 cl.loadClass(prefix + "g"), source, cl.loadClass(prefix + "b$a"));
-        RecallHooks.hook(capture, "recall.swipe.capture", new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam param) {
+        RecallHooks.hook(capture, "recall.swipe.capture", new HookBridge.Callback() {
+            @Override protected void before(HookBridge.CallFrame param) {
                 Object model = null;
                 try {
                     MotionEvent event = (MotionEvent) param.args[1];
@@ -257,11 +252,11 @@ final class RecallActionGuard {
                     Object holder = child == null ? null : holderAt.invoke(param.args[0], child);
                     if (holder != null) model = itemAt.invoke(param.args[3], position.invoke(holder));
                     if (blockedMessage(model)) { param.setResult(null); return; }
-                    if (model != null) captureModels.put(param, model);
+                    if (model != null) param.setExtra(model);
                 } catch (Throwable ignored) {}
             }
-            @Override protected void afterHookedMethod(MethodHookParam param) {
-                Object model = captureModels.remove(param);
+            @Override protected void after(HookBridge.CallFrame param) {
+                Object model = param.getExtra();
                 Object result = param.getResult();
                 if (result != null && model != null) try {
                     Object action = actionOf.invoke(result);

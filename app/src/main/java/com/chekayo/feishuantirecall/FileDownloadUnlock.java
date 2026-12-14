@@ -3,10 +3,6 @@ package com.chekayo.feishuantirecall;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-
 /**
  * 解除文件/图片下载限制 —— 飞书对加密聊天(外部/密聊)禁止另存(CipherManager.e()==1 -> download forbidden)。
  * 两处判定, 判定为"不加密/ALLOW"即解锁。纯客户端、不改数据、不影响对方。
@@ -29,17 +25,17 @@ public class FileDownloadUnlock {
             Class<?> foc = cl.loadClass("com.ss.android.lark.filedetail.impl.open.FileOpenUtils");
             Method m = uniqueStaticNoArgBoolean(foc);
             if (m != null) {
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                HookBridge.hook(m, "dlunlock.fileopen", new HookBridge.Callback() {
+                    @Override protected void before(HookBridge.CallFrame p) {
                         if (Config.downloadunlock) p.setResult(false);
                     }
                 });
-                XposedBridge.log("[fucklark] 解除下载限制: FileOpenUtils." + m.getName() + " 已 hook (进程 " + AntiRecall.currentProcessName() + ")");
+                HookBridge.log("[fucklark] 解除下载限制: FileOpenUtils." + m.getName() + " 已 hook (进程 " + AntiRecall.currentProcessName() + ")");
             } else {
-                XposedBridge.log("[fucklark] 解除下载限制: FileOpenUtils 无唯一无参 boolean 方法, 跳过(版本变动?)");
+                HookBridge.log("[fucklark] 解除下载限制: FileOpenUtils 无唯一无参 boolean 方法, 跳过(版本变动?)");
             }
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] download unlock(FileOpenUtils) install failed: " + t);
+            HookBridge.log("[fucklark] download unlock(FileOpenUtils) install failed: " + t);
         }
 
         // ② 图片下载判定: DownloadCheckUtil 里 (PhotoItem)->DownloadCheckResult 的静态方法 -> 强制 ALLOW
@@ -47,20 +43,20 @@ public class FileDownloadUnlock {
             Class<?> dc = cl.loadClass("com.ss.android.lark.widget.photo.preview.utils.DownloadCheckUtil");
             Class<?> res = cl.loadClass("com.ss.android.lark.widget.photo.preview.utils.DownloadCheckUtil$DownloadCheckResult");
             Class<?> photo = cl.loadClass("com.ss.android.lark.widget.photopicker.entity.PhotoItem");
-            final Object allow = XposedHelpers.getStaticObjectField(res, "ALLOW");
+            final Object allow = Reflect.getStaticObjectField(res, "ALLOW");
             Method m = staticMethodBySig(dc, res, photo);
             if (m != null) {
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                HookBridge.hook(m, "dlunlock.downloadcheck", new HookBridge.Callback() {
+                    @Override protected void before(HookBridge.CallFrame p) {
                         if (Config.downloadunlock) p.setResult(allow);
                     }
                 });
-                XposedBridge.log("[fucklark] 解除下载限制: DownloadCheckUtil." + m.getName() + " 已 hook (进程 " + AntiRecall.currentProcessName() + ")");
+                HookBridge.log("[fucklark] 解除下载限制: DownloadCheckUtil." + m.getName() + " 已 hook (进程 " + AntiRecall.currentProcessName() + ")");
             } else {
-                XposedBridge.log("[fucklark] 解除下载限制: DownloadCheckUtil 无 (PhotoItem)->Result 方法, 跳过");
+                HookBridge.log("[fucklark] 解除下载限制: DownloadCheckUtil 无 (PhotoItem)->Result 方法, 跳过");
             }
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] download unlock(DownloadCheckUtil) install failed: " + t);
+            HookBridge.log("[fucklark] download unlock(DownloadCheckUtil) install failed: " + t);
         }
 
         // ③ 屏蔽下载/预览/存云盘/存图审计 -> 下载无痕(跟随 Config.downloadunlock)。
@@ -80,8 +76,8 @@ public class FileDownloadUnlock {
         // 文件: hook FileDetailModuleDependency.getAuditDependency() -> 发现实现类 -> 空转其 (String×4)->void 方法
         try {
             Class<?> dep = cl.loadClass("com.ss.android.lark.filedetail.FileDetailModuleDependency");
-            XposedBridge.hookAllMethods(dep, "getAuditDependency", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
+            HookBridge.hookAllMethods(dep, "getAuditDependency", "dlunlock.getAuditDependency", new HookBridge.Callback() {
+                @Override protected void after(HookBridge.CallFrame p) {
                     Object impl = p.getResult();
                     if (impl == null) return;
                     Class<?> c = impl.getClass();
@@ -94,31 +90,31 @@ public class FileDownloadUnlock {
                         if (ps.length != 4) continue;
                         if (ps[0] != String.class || ps[1] != String.class || ps[2] != String.class || ps[3] != String.class) continue;
                         final String mn = m.getName();
-                        XposedBridge.hookMethod(m, new XC_MethodHook() {
-                            @Override protected void beforeHookedMethod(MethodHookParam q) {
+                        HookBridge.hook(m, "dlunlock.fileaudit." + c.getName() + "#" + mn + "#" + n, new HookBridge.Callback() {
+                            @Override protected void before(HookBridge.CallFrame q) {
                                 if (Config.downloadunlock) {
                                     q.setResult(null);   // 跳过审计上报
-                                    if (Config.diaglog) XposedBridge.log("[fucklark] 已拦下文件审计上报: " + mn
+                                    if (Config.diaglog) HookBridge.log("[fucklark] 已拦下文件审计上报: " + mn
                                             + "(" + java.util.Arrays.toString(q.args) + ")");
                                 }
                             }
                         });
                         n++;
                     }
-                    XposedBridge.log("[fucklark] 屏蔽下载审计: " + c.getName() + " 空转 " + n + " 个上报方法");
+                    HookBridge.log("[fucklark] 屏蔽下载审计: " + c.getName() + " 空转 " + n + " 个上报方法");
                 }
             });
-            XposedBridge.log("[fucklark] 屏蔽下载审计: 已挂 FileDetailModuleDependency.getAuditDependency (进程 " + AntiRecall.currentProcessName() + ")");
+            HookBridge.log("[fucklark] 屏蔽下载审计: 已挂 FileDetailModuleDependency.getAuditDependency (进程 " + AntiRecall.currentProcessName() + ")");
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] download-audit suppress(file) install failed: " + t);
+            HookBridge.log("[fucklark] download-audit suppress(file) install failed: " + t);
         }
         // 图片: hook PhotoPickerModuleDependencyImpl.auditImageDownload(String) -> 空转
         try {
             Class<?> ppd = cl.loadClass("com.ss.android.lark.framework.assembly.photopicker.PhotoPickerModuleDependencyImpl");
             int n = hookNamedVoidMethods(ppd, "auditImageDownload") + hookNamedVoidMethods(ppd, "auditMediaDownload");
-            XposedBridge.log("[fucklark] 屏蔽下载审计: PhotoPickerModuleDependencyImpl 已 hook " + n + " 个");
+            HookBridge.log("[fucklark] 屏蔽下载审计: PhotoPickerModuleDependencyImpl 已 hook " + n + " 个");
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] download-audit suppress(image) install failed: " + t);
+            HookBridge.log("[fucklark] download-audit suppress(image) install failed: " + t);
         }
         // 总出口(双保险): 存图/存视频的所有路径(PhotoPicker / ChatAuditDependency 等)最终都汇到审计服务
         // y33.a.a().auditImageDownload / auditMediaDownload。hook 访问器 y33.a.a() 发现服务实例, 按未混淆名空转其
@@ -126,20 +122,20 @@ public class FileDownloadUnlock {
         for (String accessorName : new String[]{"yo3.a", "y33.a"}) try {
             Method accessor = auditAccessor(cl.loadClass(accessorName));
             if (accessor == null) continue;
-            XposedBridge.hookMethod(accessor, new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
+            HookBridge.hook(accessor, "dlunlock.sinkaccessor." + accessorName, new HookBridge.Callback() {
+                @Override protected void after(HookBridge.CallFrame p) {
                     Object svc = p.getResult();
                     if (svc == null) return;
                     Class<?> c = svc.getClass();
                     if (!auditImplHooked.add("svc:" + c.getName())) return;   // 服务实现类只挂一次
                     int n = hookNamedVoidMethods(c, "auditImageDownload") + hookNamedVoidMethods(c, "auditMediaDownload");
-                    XposedBridge.log("[fucklark] 屏蔽下载审计(总出口): " + c.getName() + " 空转 " + n + " 个存图/存视频上报");
+                    HookBridge.log("[fucklark] 屏蔽下载审计(总出口): " + c.getName() + " 空转 " + n + " 个存图/存视频上报");
                 }
             });
-            XposedBridge.log("[fucklark] 屏蔽下载审计: 已挂审计服务访问器 " + accessorName);
+            HookBridge.log("[fucklark] 屏蔽下载审计: 已挂审计服务访问器 " + accessorName);
         } catch (ClassNotFoundException ignored) {
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] download-audit suppress(sink) install failed: " + t);
+            HookBridge.log("[fucklark] download-audit suppress(sink) install failed: " + t);
         }
     }
 
@@ -165,11 +161,11 @@ public class FileDownloadUnlock {
             if (m.isSynthetic() || m.isBridge()) continue;
             if (!m.getName().equals(name) || m.getReturnType() != void.class) continue;
             final String mn = m.getName();
-            XposedBridge.hookMethod(m, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
+            HookBridge.hook(m, "dlunlock.media." + c.getName() + "#" + mn + "#" + n, new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     if (Config.downloadunlock) {
                         p.setResult(null);
-                        if (Config.diaglog) XposedBridge.log("[fucklark] 已拦下存图/存视频审计上报: " + mn
+                        if (Config.diaglog) HookBridge.log("[fucklark] 已拦下存图/存视频审计上报: " + mn
                                 + "(" + java.util.Arrays.toString(p.args) + ")");
                     }
                 }

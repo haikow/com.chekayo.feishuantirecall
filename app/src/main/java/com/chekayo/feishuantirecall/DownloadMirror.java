@@ -16,9 +16,6 @@ import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.util.HashMap;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-
 /**
  * 下载文件另存到系统「下载」—— 飞书下载的文件只落到应用私有/内部目录(文件管理器不可见、其它 App 打不开)。
  * 本功能把最终【可打开】的文件复制一份到公共 Download/[子目录](MediaStore, 符合 scoped storage, 无需额外权限)。
@@ -54,8 +51,8 @@ public class DownloadMirror {
             Class<?> uih = ctx.getClassLoader().loadClass("com.ss.android.lark.utils.UIHelper");
             Method m = uih.getDeclaredMethod("mustacheFormat", int.class, String.class, String.class);
             final int wantId = ctx.getResources().getIdentifier(DL_TOAST_RES, "string", ctx.getPackageName());
-            XposedBridge.hookMethod(m, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
+            HookBridge.hook(m, "dlmirror.UIHelper.mustacheFormat", new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     if (!Config.pubdownload) return;
                     if (!"path".equals(p.args[1])) return;               // 只认 {{path}} 占位的串
                     int resId = (Integer) p.args[0];
@@ -71,9 +68,9 @@ public class DownloadMirror {
                     p.setResult("已保存到 " + rel + "/" + src.getName());
                 }
             });
-            XposedBridge.log("[fucklark][dl] 下载完成 toast 已 hook (UIHelper.mustacheFormat, resId=" + wantId + ")");
+            HookBridge.log("[fucklark][dl] 下载完成 toast 已 hook (UIHelper.mustacheFormat, resId=" + wantId + ")");
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark][dl] toast hook install failed: " + t);
+            HookBridge.log("[fucklark][dl] toast hook install failed: " + t);
         }
     }
 
@@ -87,7 +84,7 @@ public class DownloadMirror {
     static void startObserver(final Context ctx) {
         try {
             File ext = ctx.getExternalFilesDir(null);
-            if (ext == null) { XposedBridge.log("[fucklark][dl] getExternalFilesDir null, 跳过 observer"); return; }
+            if (ext == null) { HookBridge.log("[fucklark][dl] getExternalFilesDir null, 跳过 observer"); return; }
             final File dir = new File(ext, "Lark/download");
             if (!dir.exists()) dir.mkdirs();
             observer = new FileObserver(dir.getAbsolutePath(), FileObserver.CLOSE_WRITE) {
@@ -101,9 +98,10 @@ public class DownloadMirror {
                 }
             };
             observer.startWatching();
-            XposedBridge.log("[fucklark][dl] 下载另存 已监听: " + dir.getAbsolutePath());
+            HotReloadSafety.markExternalCallback("dlmirror.FileObserver");
+            HookBridge.log("[fucklark][dl] 下载另存 已监听: " + dir.getAbsolutePath());
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark][dl] observer install failed: " + t);
+            HookBridge.log("[fucklark][dl] observer install failed: " + t);
         }
     }
 
@@ -111,13 +109,14 @@ public class DownloadMirror {
     static void mirrorAsync(final Context ctx, final File src) {
         final String name = src.getName();
         if (isDup(src)) return;
+        HotReloadSafety.markThread("fucklark-dl-mirror");
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
                     copyToPublicDownload(ctx.getContentResolver(), src, name);
-                    XposedBridge.log("[fucklark][dl] 已另存到系统下载: " + name);
+                    HookBridge.log("[fucklark][dl] 已另存到系统下载: " + name);
                 } catch (Throwable t) {
-                    XposedBridge.log("[fucklark][dl] 另存失败(" + name + "): " + t);
+                    HookBridge.log("[fucklark][dl] 另存失败(" + name + "): " + t);
                     MAIN.post(new Runnable() {
                         @Override public void run() {
                             try {

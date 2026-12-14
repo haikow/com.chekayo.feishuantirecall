@@ -19,9 +19,6 @@ import java.util.ArrayList;
 import java.util.Map;
 import java.util.WeakHashMap;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-
 /** 在保留的原消息气泡上显示撤回提示或虚线标识；回收时恢复宿主布局。 */
 final class RecallBubbleUi {
     private static final long POLL_BURST_MS = 2500L;
@@ -74,15 +71,15 @@ final class RecallBubbleUi {
         Class<?> block = cl.loadClass(BLOCK), holder = cl.loadClass(BLOCK + "$MessageGlobalViewHolder");
         final java.lang.reflect.Field bubble = holder.getField("mBubbleContentContainer");
         Method bind = findBind(block, holder);
-        RecallHooks.hook(bind, "recall.bubble.bind", new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam param) {
+        RecallHooks.hook(bind, "recall.bubble.bind", new HookBridge.Callback() {
+            @Override protected void before(HookBridge.CallFrame param) {
                 View view = null;
                 try {
                     view = (View) bubble.get(param.args[0]);
                     unbind(view);
                 } catch (Throwable ignored) {}
             }
-            @Override protected void afterHookedMethod(MethodHookParam param) {
+            @Override protected void after(HookBridge.CallFrame param) {
                 try {
                     View view = (View) bubble.get(param.args[0]);
                     Object model = param.args[1];

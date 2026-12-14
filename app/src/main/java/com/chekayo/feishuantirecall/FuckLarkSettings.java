@@ -14,12 +14,6 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
-
 /**
  * FeishuKit Xposed 入口：在飞书「设置」页注入独立卡片，仅显示「模块设置」。
  * 字号/图标随同页原生 setting item 自适应；点击弹出 {@link SettingsPanel}。
@@ -28,7 +22,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
  * 1) 飞书设置 → 卡片「模块设置」；
  * 2) 桌面图标 / LSPosed 启动 → LauncherActivity。
  */
-public class FuckLarkSettings implements IXposedHookLoadPackage {
+public class FuckLarkSettings {
 
     static final String PKG_FEISHU = "com.ss.android.lark";
     static final String PKG_LARK = "com.larksuite.suite";
@@ -55,13 +49,12 @@ public class FuckLarkSettings implements IXposedHookLoadPackage {
 
     static boolean isLarkFamily(String pkg) { return PKG_FEISHU.equals(pkg) || PKG_LARK.equals(pkg); }
 
-    @Override
-    public void handleLoadPackage(LoadPackageParam lpparam) {
-        if (!isLarkFamily(lpparam.packageName) && !AntiRecall.isLarkApp(lpparam.classLoader)) return;
-        PKG = lpparam.packageName;
+    public static void install(String packageName, ClassLoader classLoader) {
+        if (!isLarkFamily(packageName) && !AntiRecall.isLarkApp(classLoader)) return;
+        PKG = packageName;
         DataViews.PKG = PKG;
         DataMigration.install();
-        hookSettingPages(lpparam.classLoader);
+        hookSettingPages(classLoader);
     }
 
     /** 多目标 hook：任一设置页类存在即挂 onResume，保证有「模块设置」入口。 */
@@ -69,21 +62,23 @@ public class FuckLarkSettings implements IXposedHookLoadPackage {
         boolean any = false;
         for (String name : SETTING_HOOK_TARGETS) {
             try {
-                XposedHelpers.findAndHookMethod(name, cl, "onResume",
-                    new XC_MethodHook() {
-                        @Override protected void afterHookedMethod(MethodHookParam param) {
+                HookBridge.findAndHookMethod(name, cl, "onResume", new Class<?>[0],
+                    "settings." + name + "#onResume",
+                    new HookBridge.Callback() {
+                        @Override protected void after(HookBridge.CallFrame param) {
                             try { inject(param.thisObject); }
-                            catch (Throwable t) { XposedBridge.log("[fucklark] inject err " + t); }
+                            catch (Throwable t) { HookBridge.log("[fucklark] inject err " + t); }
                         }
                     });
-                XposedBridge.log("[fucklark] 已 hook 设置页 " + name);
+                HookBridge.log("[fucklark] 已 hook 设置页 " + name);
                 any = true;
             } catch (Throwable ignored) { /* 该版本类名不存在，试下一个 */ }
         }
         if (!any) {
             try {
-                XposedHelpers.findAndHookMethod(android.app.Activity.class, "onResume", new XC_MethodHook() {
-                    @Override protected void afterHookedMethod(MethodHookParam param) {
+                HookBridge.hookMethod(android.app.Activity.class, "onResume", new Class<?>[0],
+                        "settings.Activity#onResume", new HookBridge.Callback() {
+                    @Override protected void after(HookBridge.CallFrame param) {
                         try {
                             android.app.Activity a = (android.app.Activity) param.thisObject;
                             String n = a.getClass().getName();
@@ -91,15 +86,15 @@ public class FuckLarkSettings implements IXposedHookLoadPackage {
                         } catch (Throwable ignored) {}
                     }
                 });
-                XposedBridge.log("[fucklark] 设置页类未命中，已 hook Activity.onResume 兜底");
+                HookBridge.log("[fucklark] 设置页类未命中，已 hook Activity.onResume 兜底");
             } catch (Throwable t) {
-                XposedBridge.log("[fucklark] hook 设置入口失败 " + t);
+                HookBridge.log("[fucklark] hook 设置入口失败 " + t);
             }
         }
     }
 
     static void inject(Object fragment) {
-        Object v = XposedHelpers.callMethod(fragment, "getView");
+        Object v = Reflect.callMethod(fragment, "getView");
         if (!(v instanceof View)) return;
         injectIntoRoot((View) v);
     }
@@ -141,14 +136,14 @@ public class FuckLarkSettings implements IXposedHookLoadPackage {
         int at = findInsertIndex(parent);
         try {
             parent.addView(card, Math.min(at, parent.getChildCount()));
-            XposedBridge.log("[fucklark] 高级设置卡片已注入 parent=" + parent.getClass().getSimpleName()
+            HookBridge.log("[fucklark] 高级设置卡片已注入 parent=" + parent.getClass().getSimpleName()
                     + " index=" + at + "/" + parent.getChildCount());
         } catch (Throwable t) {
             try {
                 parent.addView(card);
-                XposedBridge.log("[fucklark] 高级设置卡片追加到末尾 parent=" + parent.getClass().getSimpleName());
+                HookBridge.log("[fucklark] 高级设置卡片追加到末尾 parent=" + parent.getClass().getSimpleName());
             } catch (Throwable t2) {
-                XposedBridge.log("[fucklark] 高级设置卡片注入失败 " + t2);
+                HookBridge.log("[fucklark] 高级设置卡片注入失败 " + t2);
             }
         }
     }

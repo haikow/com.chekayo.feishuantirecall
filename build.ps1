@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   飞书防撤回 Xposed 模块构建脚本（可移植版）
 
@@ -35,6 +35,8 @@
   ./build.ps1 -NdkPath D:\android-ndk-r26d
 #>
 param(
+  [ValidateSet('legacy', 'api102', 'all')]
+  [string]$Flavor       = 'legacy',
   [string]$NdkPath      = '',
   [string]$SdkRoot      = '',
   [string]$JdkHome      = '',
@@ -285,87 +287,181 @@ function Find-OrCreate-Keystore {
 $KS = Find-OrCreate-Keystore
 "Keystore = $KS (alias=$KeyAlias)"
 
-# ── 构建开始 ──────────────────────────────────────────────────────────
+# ── 构建开始（单主干双变体 legacy / api102 / all） ─────────────────────
+
+$baseMf = Join-Path $PROJ 'app\src\main\AndroidManifest.xml'
+$mfText = Get-Content -Raw -Encoding UTF8 $baseMf
+$baseVc = [int]([regex]::Match($mfText, 'android:versionCode="(\d+)"').Groups[1].Value)
+$baseVn = ([regex]::Match($mfText, 'android:versionName="([^"]+)"').Groups[1].Value) -replace '-api102$', ''
+if (-not $baseVc -or -not $baseVn) { throw "Failed to parse versionCode/versionName from $baseMf" }
 
 if (Test-Path $build) { Remove-Item $build -Recurse -Force }
-New-Item -ItemType Directory -Force $build, "$build\stubs", "$build\app" | Out-Null
+New-Item -ItemType Directory -Force $build, "$build\native" | Out-Null
 
 if ($clangpp) {
-  Write-Host "`n== 0. NDK compile libantirecall.so (arm64-v8a) =="
+  Write-Host "`n== 0. NDK compile libantirecall.so (arm64-v8a, shared by all flavors) =="
   $njni = "$PROJ\native\jni"
   & $clangpp --target=aarch64-linux-android24 -fPIC -shared -O2 -fvisibility=hidden -fno-rtti -fno-exceptions -mno-outline-atomics -static-libstdc++ `
       '-Wl,-z,now' '-Wl,-z,relro' '-Wl,-z,noexecstack' '-Wl,--no-undefined' '-Wl,--pack-dyn-relocs=none' '-Wl,--hash-style=both' `
-      -o "$build\libantirecall.so" "$njni\antirecall.cpp" "$njni\resign.cpp" "$njni\And64InlineHook.cpp" -llog -ldl -lm
+      -o "$build\native\libantirecall.so" "$njni\antirecall.cpp" "$njni\resign.cpp" "$njni\And64InlineHook.cpp" -llog -ldl -lm
   if ($LASTEXITCODE) { throw "ndk compile libantirecall failed" }
 } else {
   Write-Host "`n== 0. (NDK 缺失) 复用现有 feishu-antirecall.apk 里的 libantirecall.so =="
   $releaseApk = Join-Path $PROJ 'feishu-antirecall.apk'
   if (-not (Test-Path $releaseApk)) { throw "NDK 未装且找不到可复用的 feishu-antirecall.apk" }
-  Write-Host "  so 来源: $releaseApk"
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $src = [System.IO.Compression.ZipFile]::OpenRead($releaseApk)
   try {
     $soEntry = $src.GetEntry('lib/arm64-v8a/libantirecall.so')
     if (-not $soEntry) { throw "no lib/arm64-v8a/libantirecall.so in $releaseApk" }
-    $out = Join-Path $build 'libantirecall.so'
-    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($soEntry, $out, $true)
-    Write-Host "  复用 $($soEntry.FullName) -> $out"
+    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($soEntry, "$build\native\libantirecall.so", $true)
   } finally { $src.Dispose() }
 }
-"libantirecall.so = $([math]::Round((Get-Item "$build\libantirecall.so").Length/1KB,1))KB"
+Copy-Item "$build\native\libantirecall.so" "$build\libantirecall.so" -Force
+"libantirecall.so = $([math]::Round((Get-Item "$build\native\libantirecall.so").Length/1KB,1))KB"
 
-Write-Host "`n== 1. javac stubs =="
-$stubFiles = Get-ChildItem "$PROJ\stubs" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
-& $javac --release 8 -d "$build\stubs" $stubFiles
-if ($LASTEXITCODE) { throw "javac stubs failed" }
+function Write-ModuleBuild([string]$GenDir, [string]$Vn, [int]$Vc) {
+  $pkgDir = Join-Path $GenDir 'com\chekayo\feishuantirecall'
+  New-Item -ItemType Directory -Force $pkgDir | Out-Null
+  @"
+package com.chekayo.feishuantirecall;
 
-Write-Host "`n== 2. javac module =="
-$srcFiles = Get-ChildItem "$PROJ\app\src\main\java" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
-& $javac -g -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AndroidJar" -cp "$build\stubs" -d "$build\app" $srcFiles
-if ($LASTEXITCODE) { throw "javac module failed" }
-
-Write-Host "`n== 3. d8 -> classes.dex (no desugar) =="
-# Windows 命令行长度限制(~32K): 类文件多时逐个传参会超限。d8 支持 @argfile, 每行一个路径。
-# 另: build-tools 34 的 d8 8.2 解析 JDK22 javac 产物的部分匿名类会 NPE,
-#     若存在 build/tools/r8.jar(新版 R8, 含修复)则优先用它跑 D8。
-$classFiles = Get-ChildItem "$build\app" -Recurse -Filter *.class | ForEach-Object { $_.FullName }
-$classFiles | Set-Content -Encoding ascii "$build\d8_args.txt"
-$r8Jar = Join-Path $PROJ 'tools\r8.jar'
-if (Test-Path $r8Jar) {
-  & $java -cp $r8Jar com.android.tools.r8.D8 --min-api 24 --no-desugaring --output "$build" "@$build\d8_args.txt"
-} else {
-  & $d8 --min-api 24 --no-desugaring --output "$build" "@$build\d8_args.txt"
+final class ModuleBuild {
+    static final String VERSION = "$Vn";
+    static final int VERSION_CODE = $Vc;
+    static final String BUILD = "$Vn-release";
+    private ModuleBuild() {}
 }
-if ($LASTEXITCODE) { throw "d8 failed" }
+"@ | Set-Content -Encoding UTF8 (Join-Path $pkgDir 'ModuleBuild.java')
+}
 
-Write-Host "`n== 4. aapt2 compile + link =="
-& $aapt2 compile --dir "$PROJ\app\src\main\res" -o "$build\res.zip"
-if ($LASTEXITCODE) { throw "aapt2 compile failed" }
-& $aapt2 link -o "$build\app-unsigned.apk" -I "$AndroidJar" `
-    --manifest "$PROJ\app\src\main\AndroidManifest.xml" `
-    -A "$PROJ\app\src\main\assets" `
-    --min-sdk-version 24 --target-sdk-version 34 `
-    "$build\res.zip"
-if ($LASTEXITCODE) { throw "aapt2 link failed" }
+function Build-Legacy {
+  $fdir = Join-Path $build 'legacy'
+  $outApk = Join-Path $PROJ 'feishu-antirecall.apk'
+  $vc = $baseVc; $vn = $baseVn
+  New-Item -ItemType Directory -Force "$fdir\stubs", "$fdir\app", "$fdir\gen", "$fdir\res" | Out-Null
 
-Write-Host "`n== 5. 塞入 classes.dex + lib/arm64-v8a/libantirecall.so =="
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = [System.IO.Compression.ZipFile]::Open("$build\app-unsigned.apk", 'Update')
-try {
-  $old = $zip.GetEntry('classes.dex'); if ($old) { $old.Delete() }
-  [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$build\classes.dex", 'classes.dex') | Out-Null
-  $oldso = $zip.GetEntry('lib/arm64-v8a/libantirecall.so'); if ($oldso) { $oldso.Delete() }
-  [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$build\libantirecall.so", 'lib/arm64-v8a/libantirecall.so') | Out-Null
-} finally { $zip.Dispose() }
+  Write-Host "`n== [legacy] 1. javac stubs (v$vn vc=$vc) =="
+  $stubFiles = Get-ChildItem "$PROJ\stubs" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
+  & $javac --release 8 -d "$fdir\stubs" $stubFiles
+  if ($LASTEXITCODE) { throw "javac legacy stubs failed" }
 
-Write-Host "`n== 6. zipalign =="
-& $zipalign -p -f 4 "$build\app-unsigned.apk" "$build\app-aligned.apk"
-if ($LASTEXITCODE) { throw "zipalign failed" }
+  Write-Host "== [legacy] 2. javac module =="
+  Write-ModuleBuild "$fdir\gen" $vn $vc
+  $srcFiles = @()
+  $srcFiles += Get-ChildItem "$PROJ\app\src\main\java" -Recurse -Filter *.java | Where-Object { $_.Name -ne 'ModuleBuild.java' } | ForEach-Object { $_.FullName }
+  $srcFiles += Get-ChildItem "$PROJ\app\src\legacy\java" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
+  $srcFiles += Get-ChildItem "$fdir\gen" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
+  $srcFiles | Set-Content -Encoding ascii "$fdir\src.list"
+  & $javac -g -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AndroidJar" -cp "$fdir\stubs" -d "$fdir\app" "@$fdir\src.list"
+  if ($LASTEXITCODE) { throw "javac legacy module failed" }
 
-Write-Host "`n== 7. apksigner sign =="
-& $apksigner sign --ks "$KS" --ks-pass "pass:$KeystorePass" --ks-key-alias "$KeyAlias" --key-pass "pass:$KeyPass" --out "$PROJ\feishu-antirecall.apk" "$build\app-aligned.apk"
-if ($LASTEXITCODE) { throw "apksigner failed" }
+  Write-Host "== [legacy] 3. d8 -> classes.dex =="
+  Get-ChildItem "$fdir\app" -Recurse -Filter *.class | ForEach-Object { $_.FullName } | Set-Content -Encoding ascii "$fdir\d8_args.txt"
+  $r8Jar = Join-Path $PROJ 'tools\r8.jar'
+  if (Test-Path $r8Jar) {
+    & $java -cp $r8Jar com.android.tools.r8.D8 --min-api 24 --no-desugaring --output "$fdir" "@$fdir\d8_args.txt"
+  } else {
+    & $d8 --min-api 24 --no-desugaring --output "$fdir" "@$fdir\d8_args.txt"
+  }
+  if ($LASTEXITCODE) { throw "d8 legacy failed" }
 
-Write-Host "`n== DONE =="
-& $apksigner verify --print-certs "$PROJ\feishu-antirecall.apk" 2>&1 | Select-Object -First 3
-"APK = $PROJ\feishu-antirecall.apk  size=$([math]::Round((Get-Item "$PROJ\feishu-antirecall.apk").Length/1KB,1))KB"
+  Write-Host "== [legacy] 4. aapt2 + package + sign =="
+  Copy-Item "$PROJ\app\src\main\res\*" "$fdir\res" -Recurse -Force
+  Copy-Item "$PROJ\app\src\legacy\res\*" "$fdir\res" -Recurse -Force
+  & $aapt2 compile --dir "$fdir\res" -o "$fdir\res.zip"
+  if ($LASTEXITCODE) { throw "aapt2 compile legacy failed" }
+  & $aapt2 link -o "$fdir\app-unsigned.apk" -I "$AndroidJar" `
+      --manifest "$PROJ\app\src\main\AndroidManifest.xml" `
+      -A "$PROJ\app\src\main\assets" -A "$PROJ\app\src\legacy\assets" `
+      --min-sdk-version 24 --target-sdk-version 34 "$fdir\res.zip"
+  if ($LASTEXITCODE) { throw "aapt2 link legacy failed" }
+
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip = [System.IO.Compression.ZipFile]::Open("$fdir\app-unsigned.apk", 'Update')
+  try {
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$fdir\classes.dex", 'classes.dex') | Out-Null
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$build\native\libantirecall.so", 'lib/arm64-v8a/libantirecall.so') | Out-Null
+  } finally { $zip.Dispose() }
+
+  & $zipalign -p -f 4 "$fdir\app-unsigned.apk" "$fdir\app-aligned.apk"
+  if ($LASTEXITCODE) { throw "zipalign legacy failed" }
+  & $apksigner sign --ks "$KS" --ks-pass "pass:$KeystorePass" --ks-key-alias "$KeyAlias" --key-pass "pass:$KeyPass" --out $outApk "$fdir\app-aligned.apk"
+  if ($LASTEXITCODE) { throw "apksigner legacy failed" }
+  & $apksigner verify --print-certs $outApk 2>&1 | Select-Object -First 3
+  "APK [legacy] = $outApk  size=$([math]::Round((Get-Item $outApk).Length/1KB,1))KB"
+
+  if (Test-Path "$build\stubs") { Remove-Item "$build\stubs" -Recurse -Force }
+  if (Test-Path "$build\app") { Remove-Item "$build\app" -Recurse -Force }
+  Copy-Item "$fdir\stubs" "$build\stubs" -Recurse -Force
+  Copy-Item "$fdir\app" "$build\app" -Recurse -Force
+}
+
+function Build-Api102 {
+  $fdir = Join-Path $build 'api102'
+  $outApk = Join-Path $PROJ 'feishu-antirecall-api102.apk'
+  $vc = 1000 + $baseVc; $vn = "$baseVn-api102"
+  $xapiAar = Join-Path $PROJ 'third_party\libxposed\api-102.0.0.aar'
+  if (-not (Test-Path $xapiAar)) { throw "libxposed AAR not found: $xapiAar" }
+  New-Item -ItemType Directory -Force "$fdir\stubs", "$fdir\libxposed", "$fdir\app", "$fdir\gen" | Out-Null
+
+  Write-Host "`n== [api102] 1. extract api-102.0.0 + compile LambdaMetafactory stub (v$vn vc=$vc) =="
+  Push-Location "$fdir\libxposed"
+  try { & $jar -xf $xapiAar classes.jar } finally { Pop-Location }
+  & $javac --release 8 -d "$fdir\stubs" "$PROJ\stubs\java\lang\invoke\LambdaMetafactory.java"
+  if ($LASTEXITCODE) { throw "javac api102 stub failed" }
+
+  Write-Host "== [api102] 2. javac module =="
+  Write-ModuleBuild "$fdir\gen" $vn $vc
+  $srcFiles = @()
+  $srcFiles += Get-ChildItem "$PROJ\app\src\main\java" -Recurse -Filter *.java | Where-Object { $_.Name -ne 'ModuleBuild.java' } | ForEach-Object { $_.FullName }
+  $srcFiles += Get-ChildItem "$PROJ\app\src\api102\java" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
+  $srcFiles += Get-ChildItem "$fdir\gen" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
+  $srcFiles | Set-Content -Encoding ascii "$fdir\src.list"
+  & $javac -g -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AndroidJar" -cp "$fdir\stubs;$fdir\libxposed\classes.jar" -d "$fdir\app" "@$fdir\src.list"
+  if ($LASTEXITCODE) { throw "javac api102 module failed" }
+
+  Write-Host "== [api102] 3. d8 -> classes.dex (min-api 29) =="
+  Get-ChildItem "$fdir\app" -Recurse -Filter *.class | ForEach-Object { $_.FullName } | Set-Content -Encoding ascii "$fdir\d8_args.txt"
+  & $d8 --min-api 29 --output "$fdir" "@$fdir\d8_args.txt"
+  if ($LASTEXITCODE) { throw "d8 api102 failed" }
+
+  Write-Host "== [api102] 4. aapt2 + package + sign =="
+  $apiMf = (Get-Content -Raw -Encoding UTF8 "$PROJ\app\src\api102\AndroidManifest.xml") -replace '__API102_VC__', "$vc" -replace '__API102_VN__', $vn
+  $apiMf | Set-Content -Encoding UTF8 "$fdir\AndroidManifest.xml"
+  & $aapt2 compile --dir "$PROJ\app\src\main\res" -o "$fdir\res.zip"
+  if ($LASTEXITCODE) { throw "aapt2 compile api102 failed" }
+  & $aapt2 link -o "$fdir\app-unsigned.apk" -I "$AndroidJar" `
+      --manifest "$fdir\AndroidManifest.xml" `
+      -A "$PROJ\app\src\main\assets" `
+      --min-sdk-version 29 --target-sdk-version 34 "$fdir\res.zip"
+  if ($LASTEXITCODE) { throw "aapt2 link api102 failed" }
+
+  $modProp = (Get-Content -Raw -Encoding UTF8 "$PROJ\app\src\api102\resources\META-INF\xposed\module.prop") -replace '__API102_VC__', "$vc" -replace '__API102_VN__', $vn
+  $modProp | Set-Content -NoNewline -Encoding UTF8 "$fdir\module.prop"
+
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip = [System.IO.Compression.ZipFile]::Open("$fdir\app-unsigned.apk", 'Update')
+  try {
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$fdir\classes.dex", 'classes.dex') | Out-Null
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$build\native\libantirecall.so", 'lib/arm64-v8a/libantirecall.so') | Out-Null
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$PROJ\app\src\api102\resources\META-INF\xposed\java_init.list", 'META-INF/xposed/java_init.list') | Out-Null
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$fdir\module.prop", 'META-INF/xposed/module.prop') | Out-Null
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$PROJ\app\src\api102\resources\META-INF\xposed\scope.list", 'META-INF/xposed/scope.list') | Out-Null
+  } finally { $zip.Dispose() }
+
+  & $zipalign -p -f 4 "$fdir\app-unsigned.apk" "$fdir\app-aligned.apk"
+  if ($LASTEXITCODE) { throw "zipalign api102 failed" }
+  & $apksigner sign --ks "$KS" --ks-pass "pass:$KeystorePass" --ks-key-alias "$KeyAlias" --key-pass "pass:$KeyPass" --out $outApk "$fdir\app-aligned.apk"
+  if ($LASTEXITCODE) { throw "apksigner api102 failed" }
+  & $apksigner verify --print-certs $outApk 2>&1 | Select-Object -First 3
+  "APK [api102] = $outApk  size=$([math]::Round((Get-Item $outApk).Length/1KB,1))KB"
+}
+
+switch ($Flavor) {
+  'legacy' { Build-Legacy }
+  'api102' { Build-Api102 }
+  'all'    { Build-Legacy; Build-Api102 }
+}
+
+Write-Host "`n== BUILD COMPLETE (flavor=$Flavor) =="

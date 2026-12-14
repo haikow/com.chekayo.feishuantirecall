@@ -13,10 +13,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-
 /**
  * 隐藏消息下方「相关知识 … 查看 ×」推荐条。
  * 真机确认：reply_layout → ai_smart_reply_stub → ai_smart_reply_tip。
@@ -51,8 +47,8 @@ public final class RelatedKnowledgeBlock {
                 if (isAiNode(child) || isReplyLayout(parent)) schedule(parent);
             }
         });
-        hook(View.class, "setId", int.class, new XC_MethodHook() {
-            @Override protected void afterHookedMethod(MethodHookParam p) {
+        hook(View.class, "setId", new Class<?>[]{int.class}, new HookBridge.Callback() {
+            @Override protected void after(HookBridge.CallFrame p) {
                 try {
                     View v = (View) p.thisObject;
                     if (onMainThread() && HIDDEN.containsKey(v) && !isAiNode(v) && !isReplyLayout(v)) restore(v);
@@ -60,16 +56,16 @@ public final class RelatedKnowledgeBlock {
                 } catch (Throwable ignored) {}
             }
         });
-        hook(View.class, "onAttachedToWindow", new XC_MethodHook() {
-            @Override protected void afterHookedMethod(MethodHookParam p) {
+        hook(View.class, "onAttachedToWindow", new Class<?>[0], new HookBridge.Callback() {
+            @Override protected void after(HookBridge.CallFrame p) {
                 try {
                     View v = (View) p.thisObject;
                     if (isAiNode(v) || isReplyLayout(v)) schedule(v);
                 } catch (Throwable ignored) {}
             }
         });
-        hook(View.class, "onDetachedFromWindow", new XC_MethodHook() {
-            @Override protected void afterHookedMethod(MethodHookParam p) {
+        hook(View.class, "onDetachedFromWindow", new Class<?>[0], new HookBridge.Callback() {
+            @Override protected void after(HookBridge.CallFrame p) {
                 try { if (onMainThread()) restore((View) p.thisObject); }
                 catch (Throwable ignored) {}
             }
@@ -96,12 +92,12 @@ public final class RelatedKnowledgeBlock {
                 return out;
             }
         });
-        XposedBridge.log("[fucklark] 相关知识屏蔽: ai_smart_reply 资源 hooks 已安装");
+        HookBridge.log("[fucklark] 相关知识屏蔽: ai_smart_reply 资源 hooks 已安装");
     }
 
-    private static void hook(Class<?> type, String name, Object... args) {
-        try { XposedHelpers.findAndHookMethod(type, name, args); }
-        catch (Throwable t) { XposedBridge.log("[fucklark] related knowledge hook " + name + " failed: " + t); }
+    private static void hook(Class<?> type, String name, Class<?>[] params, HookBridge.Callback cb) {
+        try { HookBridge.hookMethod(type, name, params, "relknow." + type.getName() + "#" + name, cb); }
+        catch (Throwable t) { HookBridge.log("[fucklark] related knowledge hook " + name + " failed: " + t); }
     }
 
     private static boolean onMainThread() { return Looper.myLooper() == Looper.getMainLooper(); }
@@ -167,7 +163,7 @@ public final class RelatedKnowledgeBlock {
                     Object parent = view.getParent();
                     if (parent instanceof View && isReplyLayout((View) parent)) updateTree((View) parent, 0);
                 } catch (Throwable t) {
-                    XposedBridge.log("[fucklark] related knowledge update failed: " + t);
+                    HookBridge.log("[fucklark] related knowledge update failed: " + t);
                 }
             }
         });
@@ -200,7 +196,7 @@ public final class RelatedKnowledgeBlock {
         long now = System.currentTimeMillis();
         if (now - lastLogAt > 800) {
             lastLogAt = now;
-            XposedBridge.log("[fucklark] 相关知识: 隐藏推荐区域 id=" + resourceName(v)
+            HookBridge.log("[fucklark] 相关知识: 隐藏推荐区域 id=" + resourceName(v)
                     + " class=" + v.getClass().getName());
         }
     }

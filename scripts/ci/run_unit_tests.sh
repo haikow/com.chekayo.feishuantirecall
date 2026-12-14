@@ -17,6 +17,21 @@ fi
 
 # ── 2. JDK 与 Android SDK (android.jar) 探测 ─────────────────────
 JDKHOME="${JAVA_HOME:-}"
+if [[ -z "$JDKHOME" || ! -x "$JDKHOME/bin/javac" ]]; then
+  for cand in \
+    /opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
+    /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+    /opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home \
+    /usr/local/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
+    /usr/local/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home; do
+    [[ -x "$cand/bin/javac" ]] && { JDKHOME="$cand"; break; }
+  done
+fi
+if [[ -z "$JDKHOME" || ! -x "$JDKHOME/bin/javac" ]]; then
+  if [[ -x /usr/libexec/java_home ]]; then
+    JDKHOME="$(/usr/libexec/java_home 2>/dev/null || true)"
+  fi
+fi
 if [[ -n "$JDKHOME" && -x "$JDKHOME/bin/javac" ]]; then
   JAVAC="$JDKHOME/bin/javac"
   JAVA="$JDKHOME/bin/java"
@@ -84,3 +99,19 @@ fi
 for fqcn in "${TEST_CLASSES[@]}"; do
   "$JAVA" -cp "$CP" "$fqcn"
 done
+
+# ── 3. 若已执行 ./build.sh all（存在 build/api102/app），直接针对真实 api-102.0.0.aar + Api102HookBackend 跑专项回归 ──
+if [[ -d build/api102/app && -f build/api102/libxposed/classes.jar && -f tests/recall/Api102BackendRegressionTest.java ]]; then
+  echo "== [3/3] Real libxposed API 102 backend regression tests =="
+  rm -rf build/api102-tests
+  mkdir -p build/api102-tests
+  if [[ -d tests/recall/stubs ]]; then
+    find tests/recall/stubs -name '*.java' ! -path '*/de/robv/*' | sort > build/api102-stubs.list
+    if [[ -s build/api102-stubs.list ]]; then
+      "$JAVAC" -encoding UTF-8 -source 8 -target 8 -d build/api102-tests @build/api102-stubs.list
+    fi
+  fi
+  API102_CP="build/api102-tests:build/api102/app:build/api102/stubs:build/api102/libxposed/classes.jar:$ANDROID_JAR"
+  "$JAVAC" -encoding UTF-8 -source 8 -target 8 -cp "$API102_CP" -d build/api102-tests tests/recall/Api102BackendRegressionTest.java
+  "$JAVA" -cp "$API102_CP" com.chekayo.feishuantirecall.Api102BackendRegressionTest
+fi

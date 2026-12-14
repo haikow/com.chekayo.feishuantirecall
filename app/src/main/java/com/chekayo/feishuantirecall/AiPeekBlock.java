@@ -8,8 +8,6 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
 
-import de.robv.android.xposed.XposedBridge;
-
 /**
  * 屏蔽会话内 AI 总结「消息速览」浮层（整条，含边框）。
  *
@@ -58,7 +56,7 @@ public final class AiPeekBlock {
             long now = System.currentTimeMillis();
             if (now - lastHitLogAt < 800) return;
             lastHitLogAt = now;
-            XposedBridge.log("[fucklark] 消息速览命中#" + hitCount + " via=" + via
+            HookBridge.log("[fucklark] 消息速览命中#" + hitCount + " via=" + via
                     + " " + detail + " (进程 " + AntiRecall.currentProcessName() + ")");
         } catch (Throwable ignored) {}
     }
@@ -116,7 +114,7 @@ public final class AiPeekBlock {
             }
         });
 
-        XposedBridge.log("[fucklark] 消息速览屏蔽: 已注册到 ViewHookHub (进程 "
+        HookBridge.log("[fucklark] 消息速览屏蔽: 已注册到 ViewHookHub (进程 "
                 + AntiRecall.currentProcessName() + ")");
     }
 

@@ -9,22 +9,19 @@ import java.io.FileOutputStream;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.IXposedHookZygoteInit;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
-
 import com.chekayo.feishuantirecall.Config;
 import com.chekayo.feishuantirecall.AntiRecall;
+import com.chekayo.feishuantirecall.HookBridge;
+import com.chekayo.feishuantirecall.HotReloadSafety;
 import com.chekayo.feishuantirecall.ProfileBulk;
+import com.chekayo.feishuantirecall.Reflect;
 
 /**
  * 组织档案通过登录进程的 SDK 读取，目录按来源应用、账号与企业隔离。
  * 范围观察器先通知独立 App 切换当前范围，再允许当前会话提交文件。
  * 旧 native 档案方法仅保留 ABI 声明，不再启动无法确认企业归属的数据库采集循环。
  */
-public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteInit {
+public class ResignTracker {
 
     static final String PKG_FEISHU = "com.ss.android.lark";
     static final String PKG_LARK = "com.larksuite.suite";   // 国际版, v7.72.10 真机确认
@@ -47,7 +44,7 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
             REFRESH.notifyAll();
         }
         OrganizationApiCollector.requestRefresh(true);
-        XposedBridge.log(TAG + ": 请求刷新 " + reason);
+        HookBridge.log(TAG + ": 请求刷新 " + reason);
     }
 
     private static void waitForRefresh(long delay, long generation) {
@@ -67,18 +64,17 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
     public static native int nativeArmRoster(String path);  // 请求一次全量花名册 dump -> JSONL
     public static native int nativeRosterResult();          // -999 pending, >=0 行数, -1 句柄未就绪
 
-    @Override
-    public void initZygote(IXposedHookZygoteInit.StartupParam sp) { MODULE_PATH = sp.modulePath; }
+    public static void setModulePath(String modulePath) { MODULE_PATH = modulePath; }
 
-    @Override
-    public void handleLoadPackage(LoadPackageParam lpparam) {
-        if (!isLarkFamily(lpparam.packageName) && !AntiRecall.isLarkApp(lpparam.classLoader)) return;
-        PKG = lpparam.packageName;   // 锁定当前目标(主进程内唯一)
+    public static void install(String packageName, final ClassLoader classLoader) {
+        if (!isLarkFamily(packageName) && !AntiRecall.isLarkApp(classLoader)) return;
+        PKG = packageName;   // 锁定当前目标(主进程内唯一)
         // 只在主进程干活 (子进程无消息库/会重复)
         if (!PKG.equals(currentProcessName())) return;
 
         if (STARTED) return; STARTED = true;
-        // 起后台线程: 先等 Application context 就绪, 再抽 so + 装 hook + 周期 dump
+        // 起后台线程: 先等 Application context 就绪, 再装组织 API 调度
+        HotReloadSafety.markThread("lark-resign-boot");
         Thread boot = new Thread(new Runnable() {
             @Override public void run() {
                 Context ctx = null;
@@ -87,9 +83,9 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
                     if (ctx != null) break;
                     sleep(150);
                 }
-                if (ctx == null) { XposedBridge.log(TAG + ": 拿不到 app context, 放弃"); return; }
-                try { start(ctx, lpparam.classLoader); }
-                catch (Throwable t) { XposedBridge.log(TAG + ": start err " + t); }
+                if (ctx == null) { HookBridge.log(TAG + ": 拿不到 app context, 放弃"); return; }
+                try { start(ctx, classLoader); }
+                catch (Throwable t) { HookBridge.log(TAG + ": start err " + t); }
             }
         }, "lark-resign-boot");
         boot.setDaemon(true);
@@ -99,7 +95,7 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
     static Context currentAppContext() {
         try {
             Class<?> at = Class.forName("android.app.ActivityThread");
-            Object app = XposedHelpers.callStaticMethod(at, "currentApplication");
+            Object app = Reflect.callStaticMethod(at, "currentApplication");
             return app instanceof Context ? (Context) app : null;
         } catch (Throwable t) { return null; }
     }
@@ -109,7 +105,7 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
         com.chekayo.feishuantirecall.Diag.setFilesDir(ctx.getFilesDir());
         com.chekayo.feishuantirecall.ArchiveRuntime.install(ctx, hostLoader);
         OrganizationApiCollector.install(ctx, hostLoader);
-        XposedBridge.log(TAG + ": 组织 API 调度已安装，档案使用 SDK 账号与企业范围");
+        HookBridge.log(TAG + ": 组织 API 调度已安装，档案使用 SDK 账号与企业范围");
         com.chekayo.feishuantirecall.Diag.w("成员档案服务已启动，等待确认账号与企业范围");
         // 旧 native 采集持有数据库句柄，无法证明其所属当前企业；不再写入新隔离档案。
         // 消息防撤回的 native 初始化仍由 AntiRecall 独立负责。
@@ -142,7 +138,7 @@ public class ResignTracker implements IXposedHookLoadPackage, IXposedHookZygoteI
                 writeText(allFile, all.toString(1));
                 return all.length();
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": merge err " + t);
+                HookBridge.log(TAG + ": merge err " + t);
                 return -1;
             }
         }

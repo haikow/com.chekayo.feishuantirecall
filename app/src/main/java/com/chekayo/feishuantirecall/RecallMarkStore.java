@@ -99,7 +99,7 @@ final class RecallMarkStore {
             for (String mark : disk.read(directory, uid)) value.insert(mark);
             value.loaded = true;
         } catch (IOException failure) {
-            de.robv.android.xposed.XposedBridge.log("[fucklark] recall marker read failed: " + failure.getClass().getSimpleName());
+            HookBridge.log("[fucklark] recall marker read failed: " + failure.getClass().getSimpleName());
         } finally { value.loadQueued.set(false); }
     }
     // 回调与初次扫描位于同一 worker 队列，保证先读旧账号再执行绑定。
@@ -136,7 +136,7 @@ final class RecallMarkStore {
             try { disk.write(directory, uid, new HashSet<String>(value.marks)); }
             catch (IOException failure) {
                 dirty.add(uid);
-                de.robv.android.xposed.XposedBridge.log("[fucklark] recall marker write failed: " + failure.getClass().getSimpleName());
+                HookBridge.log("[fucklark] recall marker write failed: " + failure.getClass().getSimpleName());
             }
         }
         flushQueued.set(false);

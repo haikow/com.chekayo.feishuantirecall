@@ -13,8 +13,6 @@ import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
-import de.robv.android.xposed.XC_MethodHook;
-
 public final class RecallBehaviorTest {
     static int checks;
     static String uid = "1001";
@@ -25,23 +23,21 @@ public final class RecallBehaviorTest {
     }
 
     static final class HookCall {
-        final XC_MethodHook.MethodHookParam param = new XC_MethodHook.MethodHookParam();
+        HookBridge.CallFrame frame;
         int proceedCount;
         Object result;
     }
 
-    static HookCall runHook(XC_MethodHook hook, Object receiver, Object[] args, Object originalResult) throws Throwable {
+    static HookCall runHook(HookBridge.Callback hook, Object receiver, Object[] args, Object originalResult) throws Throwable {
         HookCall call = new HookCall();
-        call.param.thisObject = receiver;
-        call.param.args = args == null ? new Object[0] : args;
-        hook.invokeBefore(call.param);
-        if (!call.param.returnEarly) {
+        call.frame = new HookBridge.CallFrame(null, receiver, args == null ? new Object[0] : args);
+        hook.invokeBefore(call.frame);
+        if (!call.frame.isReturnEarly()) {
             call.proceedCount = 1;
-            call.param.setResult(originalResult);
-            call.param.returnEarly = false;
-            hook.invokeAfter(call.param);
+            call.frame.setNormalResult(originalResult);
+            hook.invokeAfter(call.frame);
         }
-        call.result = call.param.getResult();
+        call.result = call.frame.getResult();
         return call;
     }
 

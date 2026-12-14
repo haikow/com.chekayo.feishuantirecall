@@ -2,10 +2,6 @@ package com.chekayo.feishuantirecall;
 
 import java.lang.reflect.Method;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-
 /**
  * 解除「保密模式」限制 —— 飞书企业「保密模式」(代码里叫 RestrictedMode)会禁止会话内复制/转发/下载/截屏/存表情,
  * 操作时中止并弹「保密模式已开启…」。纯客户端门禁, 放行即解。不改数据、不影响对方、服务端无感。
@@ -38,15 +34,15 @@ public class RestrictedModeUnlock {
         try {
             Class<?> setting = cl.loadClass("com.ss.android.lark.chat.entity.chat.Chat$RestrictedModeSetting");
             Method m = setting.getDeclaredMethod("getSwitch");
-            XposedBridge.hookMethod(m, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
+            HookBridge.hook(m, "restrict.getSwitch", new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     if (Config.restrictunlock) p.setResult(false);   // 保密开关=关 -> 复制/转发/下载等全放行
                 }
             });
-            XposedBridge.log("[fucklark] 解除保密模式限制: Chat$RestrictedModeSetting.getSwitch 已 hook (进程 "
+            HookBridge.log("[fucklark] 解除保密模式限制: Chat$RestrictedModeSetting.getSwitch 已 hook (进程 "
                     + AntiRecall.currentProcessName() + ")");
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] restricted-mode unlock(getSwitch) install failed: " + t);
+            HookBridge.log("[fucklark] restricted-mode unlock(getSwitch) install failed: " + t);
         }
 
         // ② 兜底: 逐消息 disabledAction 门禁拦截器 -> 强制 false(不拦)
@@ -59,17 +55,17 @@ public class RestrictedModeUnlock {
                 if (m.getReturnType() != boolean.class) continue;
                 Class<?>[] ps = m.getParameterTypes();
                 if (ps.length == 0 || ps[0] != actionType) continue;   // boolean (MessageActionType, ...)
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                HookBridge.hook(m, "restrict.interceptor#" + hooked, new HookBridge.Callback() {
+                    @Override protected void before(HookBridge.CallFrame p) {
                         if (Config.restrictunlock) p.setResult(false);   // 不拦截 -> 菜单项恢复可用、不弹 toast
                     }
                 });
                 hooked++;
             }
-            XposedBridge.log("[fucklark] 解除保密模式限制: MessageRestrictedActionInterceptor 已 hook " + hooked
+            HookBridge.log("[fucklark] 解除保密模式限制: MessageRestrictedActionInterceptor 已 hook " + hooked
                     + " 个门禁方法 (进程 " + AntiRecall.currentProcessName() + ")");
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] restricted-mode unlock(interceptor) install failed: " + t);
+            HookBridge.log("[fucklark] restricted-mode unlock(interceptor) install failed: " + t);
         }
 
         // ③ 屏蔽复制审计 -> 真正无痕(仅 7.70 定位):
@@ -87,18 +83,18 @@ public class RestrictedModeUnlock {
                 if (m.getReturnType() != void.class) continue;
                 Class<?>[] ps = m.getParameterTypes();
                 if (ps.length != 2 || ps[0] != action || ps[1] != msgType) continue;
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                HookBridge.hook(m, "restrict.copyaudit." + suffix + "#" + hooked, new HookBridge.Callback() {
+                    @Override protected void before(HookBridge.CallFrame p) {
                         if (Config.restrictunlock) p.setResult(null);   // 跳过审计上报
                     }
                 });
                 hooked++;
             }
-            XposedBridge.log("[fucklark] 屏蔽复制审计: " + audit.getName() + " 已 hook " + hooked
+            HookBridge.log("[fucklark] 屏蔽复制审计: " + audit.getName() + " 已 hook " + hooked
                     + " 个方法 (进程 " + AntiRecall.currentProcessName() + ")");
         } catch (ClassNotFoundException ignored) {
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] copy-audit suppress install failed: " + t);
+            HookBridge.log("[fucklark] copy-audit suppress install failed: " + t);
         }
 
         // ④ 截图不上报 -> 让企业「设备审计」的截图检测器永不启动(仅 7.70 定位):
@@ -109,31 +105,31 @@ public class RestrictedModeUnlock {
         for (String observer : new String[]{"y27.a", "gc6.a"}) try {
             Method resumed = cl.loadClass(observer).getDeclaredMethod("onActivityResumed", android.app.Activity.class);
             if (resumed.getReturnType() != void.class) continue;
-            XposedBridge.hookMethod(resumed, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
+            HookBridge.hook(resumed, "restrict.screenobs." + observer, new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     if (Config.screenshotnoaudit) p.setResult(null);   // 不启动截图检测器
                 }
             });
-            XposedBridge.log("[fucklark] 截图不上报: " + observer + ".onActivityResumed 已 hook");
+            HookBridge.log("[fucklark] 截图不上报: " + observer + ".onActivityResumed 已 hook");
         } catch (ClassNotFoundException | NoSuchMethodException ignored) {
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] screenshot-noaudit install failed: " + t);
+            HookBridge.log("[fucklark] screenshot-noaudit install failed: " + t);
         }
 
         try {
             Class<?> callback = cl.loadClass("com.ss.android.lark.auditsdk.screen.ScreenAuditCoordinator$screenshotManager$1");
             Method invoke = callback.getDeclaredMethod("invoke", android.app.Activity.class);
             if (invoke.getReturnType() == void.class && !invoke.isBridge()) {
-                XposedBridge.hookMethod(invoke, new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                HookBridge.hook(invoke, "restrict.screencoord", new HookBridge.Callback() {
+                    @Override protected void before(HookBridge.CallFrame p) {
                         if (Config.screenshotnoaudit) p.setResult(null);
                     }
                 });
-                XposedBridge.log("[fucklark] 截图不上报: ScreenAuditCoordinator 截图回调已 hook");
+                HookBridge.log("[fucklark] 截图不上报: ScreenAuditCoordinator 截图回调已 hook");
             }
         } catch (ClassNotFoundException | NoSuchMethodException ignored) {
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] screenshot coordinator install failed: " + t);
+            HookBridge.log("[fucklark] screenshot coordinator install failed: " + t);
         }
 
         // ⑤ 强制截图 -> 在飞书进程内剥离 FLAG_SECURE(窗口防截图)+ SurfaceView.setSecure(安全画面), 让系统允许截图。
@@ -155,20 +151,20 @@ public class RestrictedModeUnlock {
                 if (m.getReturnType() != void.class) continue;
                 Class<?>[] ps = m.getParameterTypes();
                 if (ps.length != 1 || ps[0] != eventCls) continue;   // writeData(Event)
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                HookBridge.hook(m, "restrict.noaudit.writeData#" + n, new HookBridge.Callback() {
+                    @Override protected void before(HookBridge.CallFrame p) {
                         if (Config.noauditall) {
                             p.setResult(null);   // 不入库 -> 不上传
-                            if (Config.diaglog) XposedBridge.log("[fucklark] 全审计无痕: 已拦下审计事件入库 writeData");
+                            if (Config.diaglog) HookBridge.log("[fucklark] 全审计无痕: 已拦下审计事件入库 writeData");
                         }
                     }
                 });
                 n++;
             }
-            XposedBridge.log("[fucklark] 全审计无痕总闸: AuditEventStorage.writeData 已 hook " + n
+            HookBridge.log("[fucklark] 全审计无痕总闸: AuditEventStorage.writeData 已 hook " + n
                     + " 个 (进程 " + AntiRecall.currentProcessName() + ")");
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] noaudit-all install failed: " + t);
+            HookBridge.log("[fucklark] noaudit-all install failed: " + t);
         }
 
         // ⑦ 双重保险(第二道全量闸): 派发链 AuditService.audit*Event -> wrapper.b.g -> AuditManager.auditSecurityEvent(Event)
@@ -176,18 +172,18 @@ public class RestrictedModeUnlock {
         //    比 writeData(混淆类)更稳。hook 它 no-op = 每个审核点在入库前再被独立拦一道。跟随 Config.noauditall。
         try {
             Class<?> am = cl.loadClass("com.ss.android.lark.audit.AuditManager");
-            int n = XposedBridge.hookAllMethods(am, "auditSecurityEvent", new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
+            int n = HookBridge.hookAllMethods(am, "auditSecurityEvent", "restrict.AuditManager.auditSecurityEvent", new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     if (Config.noauditall) {
                         p.setResult(null);
-                        if (Config.diaglog) XposedBridge.log("[fucklark] 全审计无痕(双保险): 已拦下审计中枢 auditSecurityEvent");
+                        if (Config.diaglog) HookBridge.log("[fucklark] 全审计无痕(双保险): 已拦下审计中枢 auditSecurityEvent");
                     }
                 }
-            }).size();
-            XposedBridge.log("[fucklark] 全审计无痕(双保险): AuditManager.auditSecurityEvent 已 hook " + n
+            });
+            HookBridge.log("[fucklark] 全审计无痕(双保险): AuditManager.auditSecurityEvent 已 hook " + n
                     + " 个 (进程 " + AntiRecall.currentProcessName() + ")");
         } catch (Throwable t) {
-            XposedBridge.log("[fucklark] noaudit-all(AuditManager) install failed: " + t);
+            HookBridge.log("[fucklark] noaudit-all(AuditManager) install failed: " + t);
         }
     }
 
@@ -196,39 +192,43 @@ public class RestrictedModeUnlock {
     static void installForceScreenshot() {
         // Window.setFlags(flags, mask): 把 flags 里的 FLAG_SECURE 位清掉(mask 保留 -> 等于把该位置 0)
         try {
-            XposedHelpers.findAndHookMethod(android.view.Window.class, "setFlags", int.class, int.class, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
+            HookBridge.hookMethod(android.view.Window.class, "setFlags", new Class<?>[]{int.class, int.class},
+                    "restrict.Window.setFlags", new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     if (Config.forcescreenshot) p.args[0] = ((Integer) p.args[0]) & ~FLAG_SECURE;
                 }
             });
-        } catch (Throwable t) { XposedBridge.log("[fucklark] force-screenshot(setFlags) failed: " + t); }
+        } catch (Throwable t) { HookBridge.log("[fucklark] force-screenshot(setFlags) failed: " + t); }
         // Window.addFlags(flags): 同上, 去掉 FLAG_SECURE
         try {
-            XposedHelpers.findAndHookMethod(android.view.Window.class, "addFlags", int.class, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
+            HookBridge.hookMethod(android.view.Window.class, "addFlags", new Class<?>[]{int.class},
+                    "restrict.Window.addFlags", new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     if (Config.forcescreenshot) p.args[0] = ((Integer) p.args[0]) & ~FLAG_SECURE;
                 }
             });
-        } catch (Throwable t) { XposedBridge.log("[fucklark] force-screenshot(addFlags) failed: " + t); }
+        } catch (Throwable t) { HookBridge.log("[fucklark] force-screenshot(addFlags) failed: " + t); }
         // Window.setAttributes(LayoutParams): 直接改 flags 位的路径
         try {
-            XposedHelpers.findAndHookMethod(android.view.Window.class, "setAttributes",
-                    android.view.WindowManager.LayoutParams.class, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
+            HookBridge.hookMethod(android.view.Window.class, "setAttributes",
+                    new Class<?>[]{android.view.WindowManager.LayoutParams.class},
+                    "restrict.Window.setAttributes", new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     if (!Config.forcescreenshot) return;
                     android.view.WindowManager.LayoutParams lp = (android.view.WindowManager.LayoutParams) p.args[0];
                     if (lp != null) lp.flags &= ~FLAG_SECURE;
                 }
             });
-        } catch (Throwable t) { XposedBridge.log("[fucklark] force-screenshot(setAttributes) failed: " + t); }
+        } catch (Throwable t) { HookBridge.log("[fucklark] force-screenshot(setAttributes) failed: " + t); }
         // SurfaceView.setSecure(boolean): 安全画面(视频/部分预览)强制 false
         try {
-            XposedHelpers.findAndHookMethod(android.view.SurfaceView.class, "setSecure", boolean.class, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
+            HookBridge.hookMethod(android.view.SurfaceView.class, "setSecure", new Class<?>[]{boolean.class},
+                    "restrict.SurfaceView.setSecure", new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
                     if (Config.forcescreenshot) p.args[0] = false;
                 }
             });
-        } catch (Throwable t) { XposedBridge.log("[fucklark] force-screenshot(setSecure) failed: " + t); }
-        XposedBridge.log("[fucklark] 强制截图: Window.setFlags/addFlags/setAttributes + SurfaceView.setSecure 已 hook (进程 " + AntiRecall.currentProcessName() + ")");
+        } catch (Throwable t) { HookBridge.log("[fucklark] force-screenshot(setSecure) failed: " + t); }
+        HookBridge.log("[fucklark] 强制截图: Window.setFlags/addFlags/setAttributes + SurfaceView.setSecure 已 hook (进程 " + AntiRecall.currentProcessName() + ")");
     }
 }
