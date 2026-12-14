@@ -7,9 +7,10 @@ VC="${TAG%%-*}"; VN="${TAG#*-}"
 LINE=legacy; case "$TAG" in *-api102) LINE=api102;; esac
 
 python3 - "$VN" "$LINE" "$TAG" <<'PY'
-import json, sys
+import json, os, sys
 vn, line, tag = sys.argv[1:4]
-chg = json.load(open('version.json', encoding='utf-8'))['changelog']
+ver_file = 'version-api102.json' if line == 'api102' and os.path.exists('version-api102.json') else 'version.json'
+chg = json.load(open(ver_file, encoding='utf-8'))['changelog']
 items = '\n'.join('· ' + l.lstrip('· ') for l in chg.split('\n') if l.strip())
 print(f"🎯 <b>FeishuKit · 飞书增强模块 v{vn}</b>\n")
 print(items + '\n')

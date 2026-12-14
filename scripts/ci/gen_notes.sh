@@ -18,7 +18,8 @@ def apk(name):
         if f.startswith('feishukit-') and f.endswith('.apk') and name in f:
             return os.path.join(dist, f)
     return None
-chg = json.load(open('version.json', encoding='utf-8'))['changelog']
+ver_file = 'version-api102.json' if line == 'api102' and os.path.exists('version-api102.json') else 'version.json'
+chg = json.load(open(ver_file, encoding='utf-8'))['changelog']
 items = '\n'.join('- ' + l.lstrip('· ') for l in chg.split('\n') if l.strip())
 L, A = apk('-legacy'), apk('-api102')
 if line == 'legacy' and not L: L = apk(vn)  # 无 -legacy 后缀的旧命名兜底

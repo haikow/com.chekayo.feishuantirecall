@@ -4,20 +4,23 @@
 name: pr-check
 
 on:
+  push:
+    branches: [main]
   pull_request:
-    branches: [main, libxposed-api-102-migration]
+    branches: [main]
 
 permissions:
   contents: read
   pull-requests: write
 
 concurrency:
-  group: pr-check-${{ github.event.pull_request.number }}
+  group: pr-check-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   gate:
     name: 门禁检查 (G1-G8)
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

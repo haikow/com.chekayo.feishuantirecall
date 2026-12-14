@@ -12,7 +12,8 @@ gh_retry() { for i in 1 2 3 4 5; do out=$(gh api "$@" 2>/dev/null) && { echo "$o
 
 # 1. README 变更日志插段（若该版本已存在则幂等跳过）
 gh_retry "repos/$MARKET/contents/README.md" > /tmp/market_readme.json
-if python3 - "$BASE_VN" "$SUMMARY" <<'PY' > /tmp/market_put.json; then
+rc=0
+python3 - "$BASE_VN" "$SUMMARY" <<'PY' > /tmp/market_put.json || rc=$?
 import base64, json, sys
 vn, summary = sys.argv[1], sys.argv[2]
 meta = json.load(open('/tmp/market_readme.json'))
@@ -27,9 +28,13 @@ json.dump({'message': f'docs: 变更日志 v{vn}',
            'content': base64.b64encode(text.encode('utf-8')).decode('ascii'),
            'sha': meta['sha']}, open('/tmp/market_put.json', 'w', encoding='utf-8'))
 PY
+if [ "$rc" -eq 0 ]; then
   gh_retry -X PUT "repos/$MARKET/contents/README.md" --input /tmp/market_put.json >/dev/null && echo "market README updated"
-else
+elif [ "$rc" -eq 10 ]; then
   echo "market README already contains v${BASE_VN}, skipping README edit"
+else
+  echo "market README update script failed (rc=$rc)" >&2
+  exit "$rc"
 fi
 
 # 2. 稳定版 Release(单 legacy 包，tag = <vc>-<vn>)

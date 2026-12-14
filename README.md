@@ -67,8 +67,10 @@ build.sh / build.ps1    一键构建（Linux / Windows）
 需要 JDK 11+、Android SDK（build-tools + platform）、Android NDK。
 
 ```bash
-./build.sh          # Linux/macOS
-# 或 pwsh ./build.ps1   # Windows
+./build.sh all      # Linux/macOS: 一次编译同源产出 legacy + api102 双包（默认）
+./build.sh legacy   # 仅构建传统 API 82 包 (feishu-antirecall.apk)
+./build.sh api102   # 仅构建 libxposed API 102 包 (feishu-antirecall-api102.apk)
+# 或 pwsh ./build.ps1 -Flavor all   # Windows
 ```
 
 - 脚本会自动探测 SDK/NDK/JDK；也可用环境变量覆盖（`ANDROID_HOME` / `ANDROID_NDK_HOME` / `JAVA_HOME`）。
@@ -89,21 +91,21 @@ build.sh / build.ps1    一键构建（Linux / Windows）
 - `防已读-逆向结论-v7.69.6.md` / `防已读-复盘-从native碰墙到Java破局.md`
 - [CONTRIBUTING.md](CONTRIBUTING.md) —— 怎么给新版本重新定位偏移并提 PR
 
-## 双版本发布（legacy / api102）
+## 同源双变体发布（legacy / api102）
 
-自 v1.8.9 起维护两条线，**功能一致、包名相同、同一签名**（可互相覆盖安装，数据不丢）：
+仓库采用**单主干（`main`）同源双变体架构**：70+ 个核心业务类（`app/src/main`）与 `libantirecall.so` 100% 共用，仅通过 `HookBridge` 挂接两套轻量后端（`app/src/legacy` 与 `app/src/api102`），一次编译同时产出两套 APK，**功能一致、包名相同、同一签名**（可互相覆盖安装，数据不丢）：
 
-| 线 | 分支 | 适用框架 | versionCode | 更新检查 |
+| 变体 | 源码后端 | 适用框架 | versionCode | 更新检查 |
 |---|---|---|---|---|
-| **legacy（主线）** | `main` | 传统 LSPosed / XposedBridge API 82 | 正常递增 | `version.json` |
-| **api102** | `libxposed-api-102-migration` | 仅 libxposed API 102 新框架（LSPosed v2.2+ modern） | = legacy + 1000 | `version-api102.json` |
+| **legacy（稳定包）** | `app/src/legacy` | 传统 LSPosed / XposedBridge API 82 | 正常递增 | `version.json` |
+| **api102（新框架包）** | `app/src/api102` | 仅 libxposed API 102 新框架（LSPosed v2.2+ modern） | = legacy + 1000 | `version-api102.json` |
 
 发布形态：
 
 - **本仓库**：每个版本一个 Release 挂两个包（`feishukit-<版本>-legacy.apk` / `feishukit-<版本>-api102.apk`）+ 选择说明表。
-- **模块市场镜像（Xposed-Modules-Repo）**：同样双包发布（经实际使用验证市场更新器处理正常），稳定版标记 Latest。
-- api102 线在旧框架上不会生效；拿不准选哪个就装 legacy。
-- 待 legacy 用户迁移完成（或主流框架仅支持新 API）后，api102 合回 main 转正。
+- **模块市场镜像（Xposed-Modules-Repo）**：自动按独立 tag 同步稳定版（单 `legacy` 包，标记 Latest）与预览版（单 `api102` 包，标记 Prerelease）。
+- `api102` 包在旧框架（如 API 82/101）上不会加载；拿不准选哪个就装 `legacy`。
+- 贡献者提 PR **只需基于 `main` 提交一份业务代码**（且无需修改版本号文件），CI 会自动对两个变体同时编译并做 DEX 纯净度校验。
 
 ## 赞助 / Sponsor
 
@@ -118,7 +120,7 @@ build.sh / build.ps1    一键构建（Linux / Windows）
 
 ## 发布自动化（GitHub Actions bot，2026-10 起）
 
-- **PR 即时检查**（`pr-check.yml`）：PR 一开即自动跑门禁（`scripts/pr_gate.sh`，评论「🤖 自动审查」到 PR）+ 无私钥编译验证，无需等维护者。
+- **PR 即时检查**（`pr-check.yml`）：PR 一开即自动跑门禁（`scripts/pr_gate.sh` G1–G8，评论「🤖 自动审查」到 PR）+ 同源双包无私钥编译 + DEX API 纯净度静态校验（`scripts/ci/verify_dual_apks.sh`）+ 全量回归单测。维护者本地可用 `scripts/review_pr.sh <PR号>` 一键隔离试合并与真机冒烟，用 `scripts/prepare_release.sh <版本号> "<更新说明>"` 一键派生双线版本号并打 tag。
 - **统一发布**（`publish.yml`）：push tag `<vc>-<vn>`（稳定版）或 `<vc>-<vn>-api102`（预览版）→ CI 自动：双线构建 → 签名（Secrets 私钥）→ 验签（证书指纹必须等于代码钉住的 `EXPECTED_SIG`，否则硬失败）→ 主仓库双包 Release + 市场仓库单包同步 + 电报群双包相册公告置顶。
 - 安全约束：发布 workflow 仅由 tag push / 手动触发；第三方 action 钉 commit SHA；不用 `pull_request_target`；fork PR 拿不到任何 secrets。
 

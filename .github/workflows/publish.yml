@@ -13,7 +13,7 @@ name: publish
 
 on:
   push:
-    tags: ['*-*']
+    tags: ['[0-9]*-*']
   workflow_dispatch:
     inputs:
       tag:
@@ -42,8 +42,8 @@ jobs:
         run: |
           TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           case "$TAG" in
-            *-api102) LINE=api102 ;;
-            *)        LINE=legacy ;;
+            *-api102) LINE=api102; VER_FILE=version-api102.json ;;
+            *)        LINE=legacy; VER_FILE=version.json ;;
           esac
           VC="${TAG%%-*}"; VN="${TAG#*-}"
           BASE_VN="${VN%-api102}"
@@ -52,7 +52,8 @@ jobs:
           echo "vn=$VN" >> "$GITHUB_OUTPUT"
           echo "base_vn=$BASE_VN" >> "$GITHUB_OUTPUT"
           echo "line=$LINE" >> "$GITHUB_OUTPUT"
-          echo "TAG=$TAG VC=$VC VN=$VN LINE=$LINE"
+          echo "ver_file=$VER_FILE" >> "$GITHUB_OUTPUT"
+          echo "TAG=$TAG VC=$VC VN=$VN LINE=$LINE VER_FILE=$VER_FILE"
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -117,7 +118,7 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
-              -t "${{ steps.meta.outputs.vn }} · $(python3 -c "import json;d=json.load(open('version.json'));print(d['changelog'].split(chr(10))[0].lstrip('· '))")" \
+              -t "${{ steps.meta.outputs.vn }} · $(python3 -c "import json;d=json.load(open('${{ steps.meta.outputs.ver_file }}'));print(d['changelog'].split(chr(10))[0].lstrip('· '))")" \
               -F dist/RELEASE_NOTES.md \
               ${{ steps.meta.outputs.line == 'api102' && '--prerelease' || '' }}
           fi
@@ -133,7 +134,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.MARKET_PAT }}
         run: |
-          SUMMARY="$(python3 -c "import json;d=json.load(open('version.json'));print(d['changelog'].split(chr(10))[0].lstrip('· '))")"
+          SUMMARY="$(python3 -c "import json;d=json.load(open('${{ steps.meta.outputs.ver_file }}'));print(d['changelog'].split(chr(10))[0].lstrip('· '))")"
           if [ "${{ steps.meta.outputs.line }}" = legacy ]; then
             bash scripts/ci/market_sync.sh "${{ steps.meta.outputs.tag }}" "${{ steps.meta.outputs.vn }}" \
               dist/feishukit-*-legacy.apk dist/feishukit-*-api102.apk dist/RELEASE_NOTES.md "$SUMMARY"
