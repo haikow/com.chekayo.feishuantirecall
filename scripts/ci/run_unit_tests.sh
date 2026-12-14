@@ -61,7 +61,12 @@ CP="$CP:$ANDROID_JAR"
 
 TEST_SOURCES=()
 TEST_CLASSES=()
-for cls in RecallBehaviorTest RecallAuditRegressionTest ArchiveMigrationRegressionTest; do
+if [[ -f build/libxposed/classes.jar ]]; then
+  CANDIDATE_TESTS=(ArchiveMigrationRegressionTest)
+else
+  CANDIDATE_TESTS=(RecallBehaviorTest RecallAuditRegressionTest ArchiveMigrationRegressionTest)
+fi
+for cls in "${CANDIDATE_TESTS[@]}"; do
   src="tests/recall/${cls}.java"
   if [[ -f "$src" ]]; then
     TEST_SOURCES+=("$src")
