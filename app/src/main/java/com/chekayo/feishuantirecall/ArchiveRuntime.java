@@ -33,18 +33,69 @@ public final class ArchiveRuntime {
     }
 
     public static ArchiveScope readOwner(Context ctx, ClassLoader hostLoader) {
+        if (ctx == null || hostLoader == null) return null;
         try {
             Class<?> type = hostLoader.loadClass("com.ss.android.lark.passport_api.IPassportApi");
             Method apiGetter = hostLoader.loadClass("com.ss.android.lark.utils.ApiUtils").getMethod("getApi", Class.class);
             Object api = apiGetter.invoke(null, type);
-            if (api == null || !Boolean.TRUE.equals(type.getMethod("isLogin").invoke(api))) return null;
-            String account = (String) type.getMethod("getUserId").invoke(api);
-            String tenant = (String) type.getMethod("getTenantId").invoke(api);
+            if (api == null) {
+                Diag.once("档案身份读取: Passport 服务尚未就绪");
+                return null;
+            }
+            Boolean login = invokeBooleanIfPresent(type, api, "isLogin");
+            if (Boolean.FALSE.equals(login)) {
+                Diag.once("档案身份读取: 当前宿主未登录");
+                return null;
+            }
+            String account = readPassportField(type, api, "getUserId");
+            String tenant = readPassportTenant(type, api);
+            if (!ArchiveScope.validId(account) || !ArchiveScope.validId(tenant)) {
+                Diag.once("档案身份读取: 账号或企业标识暂未就绪");
+                return null;
+            }
             // 切换发生在两个 getter 之间时拒绝拼接旧账号和新企业。
-            if (!account.equals(type.getMethod("getUserId").invoke(api))
-                    || !tenant.equals(type.getMethod("getTenantId").invoke(api))) return null;
+            String account2 = readPassportField(type, api, "getUserId");
+            String tenant2 = readPassportTenant(type, api);
+            if (!account.equals(account2) || !tenant.equals(tenant2)) return null;
             return new ArchiveScope(ctx.getPackageName(), account, tenant, 0);
-        } catch (Throwable ignored) { return null; }
+        } catch (Throwable error) {
+            Diag.once("档案身份读取失败: " + error.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private static Boolean invokeBooleanIfPresent(Class<?> type, Object target, String methodName) {
+        try {
+            Object value = type.getMethod(methodName).invoke(target);
+            return value instanceof Boolean ? (Boolean) value : null;
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        } catch (Throwable ignored) {
+            return Boolean.FALSE;
+        }
+    }
+
+    private static String readPassportField(Class<?> type, Object target, String methodName) {
+        try {
+            Object value = type.getMethod(methodName).invoke(target);
+            return value instanceof String ? ((String) value).trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String readPassportTenant(Class<?> type, Object api) {
+        String tenant = readPassportField(type, api, "getTenantId");
+        if (ArchiveScope.validId(tenant)) return tenant;
+        for (String holderMethod : new String[] {"getUser", "getAccount", "getCurrentUser"}) {
+            try {
+                Object holder = type.getMethod(holderMethod).invoke(api);
+                if (holder == null) continue;
+                String nested = readPassportField(holder.getClass(), holder, "getTenantId");
+                if (ArchiveScope.validId(nested)) return nested;
+            } catch (Throwable ignored) { }
+        }
+        return "";
     }
 
     private static synchronized void tick() throws Exception {
@@ -61,33 +112,42 @@ public final class ArchiveRuntime {
             if (session != null) {
                 ArchiveScopeStore.ensure(ctx.getFilesDir(), session);
                 ArchiveScopeStore.activate(ctx.getFilesDir(), ctx.getPackageName(), session, revision);
+                try {
+                    int migrated = LegacyArchiveMigration.migrateScope(ctx.getFilesDir(), session);
+                    if (migrated > 0) Diag.w("档案范围就绪，已迁入本宿主旧档案 " + migrated + " 条");
+                } catch (Throwable error) {
+                    android.util.Log.w("LarkOrgApi", "范围就绪时迁移旧档案失败: " + error.getClass().getSimpleName());
+                    Diag.once("档案范围就绪迁移失败: " + error.getClass().getSimpleName());
+                }
             } else ArchiveScopeStore.activate(ctx.getFilesDir(), ctx.getPackageName(), null, revision);
             DepartureBanner.scopeChanged();
-            Diag.w("档案当前范围已切换，旧数据保持隔离");
+            Diag.w(session == null ? "档案当前范围未确认，等待登录就绪" : "档案当前范围已切换，旧数据保持隔离");
         }
         Bundle state = bundle(session); state.putLong("revision", revision);
         Bundle response = ctx.getContentResolver().call(ConfigProvider.URI, "archiveActivate", null, state);
-        if (response != null && response.getBoolean("ok")) {
-            options = new ArchiveOptions(response.getBoolean("enabled", true), response.getInt("minutes", 60));
-            ArchiveScope expected = session;
-            if (expected != null && isCurrent(expected)) {
-                long[] acknowledged = response.getLongArray("acknowledged");
-                if (acknowledged != null && acknowledged.length > 0) {
-                    java.util.List<Long> ids = new java.util.ArrayList<Long>();
-                    for (long id : acknowledged) ids.add(id);
-                    synchronized (Config.PROFILES_LOCK) { EmploymentEvents.acknowledge(expected.directory(ctx.getFilesDir()), ids); }
-                }
-                String fingerprint = expected.key() + ":" + expected.revision;
-                for (String name : ArchiveScopeStore.JSON_FILES) {
-                    File file = new File(expected.directory(ctx.getFilesDir()), name);
-                    fingerprint += ":" + file.length() + ":" + file.lastModified();
-                }
-                // Switching back to an existing identity restores its own files even before a new API run.
-                long now = android.os.SystemClock.elapsedRealtime();
-                if (!fingerprint.equals(sentFingerprint) && now - lastPushAttempt >= 5000) {
-                    lastPushAttempt = now;
-                    if (ArchiveSync.pushAll() && isCurrent(expected)) sentFingerprint = fingerprint;
-                }
+        if (response == null || !response.getBoolean("ok")) {
+            Diag.once("档案范围同步至模块进程未获确认，将自动重试");
+            return;
+        }
+        options = new ArchiveOptions(response.getBoolean("enabled", true), response.getInt("minutes", 60));
+        ArchiveScope expected = session;
+        if (expected != null && isCurrent(expected)) {
+            long[] acknowledged = response.getLongArray("acknowledged");
+            if (acknowledged != null && acknowledged.length > 0) {
+                java.util.List<Long> ids = new java.util.ArrayList<Long>();
+                for (long id : acknowledged) ids.add(id);
+                synchronized (Config.PROFILES_LOCK) { EmploymentEvents.acknowledge(expected.directory(ctx.getFilesDir()), ids); }
+            }
+            String fingerprint = expected.key() + ":" + expected.revision;
+            for (String name : ArchiveScopeStore.JSON_FILES) {
+                File file = new File(expected.directory(ctx.getFilesDir()), name);
+                fingerprint += ":" + file.length() + ":" + file.lastModified();
+            }
+            // Switching back to an existing identity restores its own files even before a new API run.
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (!fingerprint.equals(sentFingerprint) && now - lastPushAttempt >= 5000) {
+                lastPushAttempt = now;
+                if (ArchiveSync.pushAll() && isCurrent(expected)) sentFingerprint = fingerprint;
             }
         }
     }

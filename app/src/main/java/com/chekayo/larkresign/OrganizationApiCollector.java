@@ -84,9 +84,15 @@ final class OrganizationApiCollector {
         worker.post(new Runnable() {
             @Override public void run() {
                 Config.load();
-                if (!Config.resign) return;
+                if (!Config.resign) {
+                    if (force) com.chekayo.feishuantirecall.Diag.w("组织采集刷新已跳过：离职同事统计开关未开启");
+                    return;
+                }
                 com.chekayo.feishuantirecall.ArchiveScope scope = com.chekayo.feishuantirecall.ArchiveRuntime.current(appContext);
-                if (scope == null || !com.chekayo.feishuantirecall.ArchiveRuntime.isCurrent(scope)) return;
+                if (scope == null || !com.chekayo.feishuantirecall.ArchiveRuntime.isCurrent(scope)) {
+                    if (force) com.chekayo.feishuantirecall.Diag.w("组织采集刷新已跳过：当前账号或企业范围尚未确认");
+                    return;
+                }
                 String uid = scope.account;
                 if (!force && !com.chekayo.feishuantirecall.ArchiveRuntime.options(appContext).enabled) return;
                 File destination = new File(com.chekayo.feishuantirecall.AccountPaths.resignDir(
@@ -147,11 +153,26 @@ final class OrganizationApiCollector {
             if (!com.chekayo.feishuantirecall.ArchiveRuntime.isCurrent(run.scope)) return;
             activeRun = run;
             run.segmentStarted = android.os.SystemClock.elapsedRealtime();
+            // 部门遍历可能耗时或因接口受限提前结束，先幂等迁入本宿主已有旧档案并同步。
+            int earlyMigrated = 0;
+            try {
+                earlyMigrated = LegacyArchiveMigration.migrateScope(appContext.getFilesDir(), run.scope);
+                if (earlyMigrated > 0) {
+                    com.chekayo.feishuantirecall.ArchiveSync.pushAll();
+                    com.chekayo.feishuantirecall.Diag.w("组织采集启动前已迁入旧档案 " + earlyMigrated + " 条");
+                }
+            } catch (Throwable error) {
+                android.util.Log.w(TAG, "采集前迁移旧档案失败: " + error.getClass().getSimpleName());
+                com.chekayo.feishuantirecall.Diag.w("组织采集启动前迁移旧档案失败: " + error.getClass().getSimpleName());
+            }
             if (run.restoreCheckpoint()) {
+                run.importedLegacy += earlyMigrated;
                 android.util.Log.i(TAG, "组织采集已恢复断点：部门页=" + run.departmentCount + "，成员=" + run.members.size());
+                com.chekayo.feishuantirecall.Diag.w("组织采集已恢复断点：部门页=" + run.departmentCount + "，成员=" + run.members.size());
                 run.nextDepartment();
                 return;
             }
+            run.importedLegacy += earlyMigrated;
             Class<?> builder = hostLoader.loadClass(DEPT_REQUEST + "$Builder");
             Object requestBuilder = builder.newInstance();
             setEnum(requestBuilder, "sync_data_strategy", STRATEGY_CLASS, "FORCE_SERVER");
@@ -170,6 +191,7 @@ final class OrganizationApiCollector {
                 }
             }, run);
             android.util.Log.i(TAG, "已请求所属部门，将回溯祖先并遍历可见组织分支");
+            com.chekayo.feishuantirecall.Diag.w("组织采集已启动：正在请求所属部门");
         } catch (Throwable e) {
             fail(runGeneration, "启动通讯录请求", e);
         }
@@ -372,7 +394,7 @@ final class OrganizationApiCollector {
             if (basicPrepared) return;
             basicPrepared = true;
             try {
-                localLegacy = LegacyArchiveMigration.scan(appContext.getFilesDir(), scope.tenant);
+                localLegacy = LegacyArchiveMigration.scan(appContext.getFilesDir(), scope.tenant, scope.account, true);
                 int offset = 0;
                 for (int page = 0; page < 10000 && current(id); page++) {
                     android.os.Bundle request = new android.os.Bundle();
@@ -646,9 +668,11 @@ final class OrganizationApiCollector {
             com.chekayo.feishuantirecall.ArchiveSync.pushAll();
             checkpointFile().delete();
             finished = true;
-            android.util.Log.i(TAG, "组织采集" + (errors == 0 ? "完成" : "部分完成") + "：部门=" + departmentNodes.size()
+            String summary = "组织采集" + (errors == 0 ? "完成" : "部分完成") + "：部门=" + departmentNodes.size()
                     + "，部门页=" + departmentCount + "，当前组织成员=" + rosterIds.size() + "，档案成员=" + members.size()
-                    + "，旧档案合并=" + importedLegacy + "，详情跳过=" + skippedSmsProfiles + "，异常=" + errors);
+                    + "，旧档案合并=" + importedLegacy + "，详情跳过=" + skippedSmsProfiles + "，异常=" + errors;
+            android.util.Log.i(TAG, summary);
+            com.chekayo.feishuantirecall.Diag.w(summary);
             android.util.Log.i(TAG, "资料字段非空计数（仅字段名）=" + fieldCounts.toString());
             if (activeRun == this) activeRun = null;
         }
@@ -851,9 +875,12 @@ final class OrganizationApiCollector {
                 Integer previous = run.commandFailures.get(commandName);
                 int count = previous == null ? 1 : previous + 1;
                 run.commandFailures.put(commandName, count);
-                if (count == 1 || count % 20 == 0)
-                    android.util.Log.w(TAG, ("GET_USER_PROFILE_V2".equals(commandName) ? "成员详情" : "部门目录")
-                            + "请求失败或超时，累计=" + count + (run.lastErrorCode == null ? "" : "，服务端错误码=" + run.lastErrorCode));
+                if (count == 1 || count % 20 == 0) {
+                    String warn = ("GET_USER_PROFILE_V2".equals(commandName) ? "成员详情" : "部门目录")
+                            + "请求失败或超时，累计=" + count + (run.lastErrorCode == null ? "" : "，服务端错误码=" + run.lastErrorCode);
+                    android.util.Log.w(TAG, warn);
+                    com.chekayo.feishuantirecall.Diag.w("组织采集: " + warn);
+                }
                 run.lastErrorCode = null;
                 if ("GET_SUBORDINATE_DEPARTMENTS".equals(commandName)) run.finish();
                 else if ("GET_DEPARTMENT_COMBINE_CHAT".equals(commandName)) {
@@ -1088,7 +1115,9 @@ final class OrganizationApiCollector {
     }
     private static void fail(long id, String stage, Throwable error) {
         if (id != generation) return;
-        android.util.Log.w(TAG, stage + "失败: " + error.getClass().getSimpleName());
+        String msg = stage + "失败: " + error.getClass().getSimpleName();
+        android.util.Log.w(TAG, msg);
+        com.chekayo.feishuantirecall.Diag.w("组织采集: " + msg);
         if (activeRun != null && activeRun.id == id) { activeRun.errors++; activeRun.finish(); }
     }
 }

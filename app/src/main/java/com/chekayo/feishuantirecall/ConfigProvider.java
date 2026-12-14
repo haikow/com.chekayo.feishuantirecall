@@ -85,7 +85,7 @@ public class ConfigProvider extends ContentProvider {
                     throw new SecurityException("Current host scope required");
                 int offset = extras.getInt("offset", 0);
                 if (offset < 0) throw new IllegalArgumentException();
-                JSONObject candidates = LegacyArchiveMigration.scan(ctx.getFilesDir(), scope.tenant);
+                JSONObject candidates = LegacyArchiveMigration.scan(ctx.getFilesDir(), scope.tenant, scope.account, true);
                 java.util.ArrayList<String> ids = LegacyArchiveMigration.keys(candidates);
                 java.util.Collections.sort(ids);
                 JSONArray page = new JSONArray(); int next = Math.min(offset, ids.size()), length = 0;
