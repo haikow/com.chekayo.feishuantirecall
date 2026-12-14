@@ -1,14 +1,14 @@
-# 统一发布 bot: push tag(<vc>-<vn> 或 <vc>-<vn>-api102) → 同源双变体构建+签名+纯净度校验+单测+三端发布 全自动
+# 统一发布 bot（支持两种零阻力发版方式）：
+#   方式 A（纯网页 / 手机浏览器一键发版）：
+#     网页合入 PR 后 → Actions → publish → Run workflow（填更新说明或留空自动汇总提交）
+#     → 云端自动递增 5 处版本号 → 双包编译+正式签名+纯净度+299项单测 → 回写 main 并打 tag → GitHub + 插件市场 + TG 三端同步发布
+#   方式 B（本地打 tag 推送）：
+#     push tag(<vc>-<vn> 或 <1000+vc>-<vn>-api102) → 云端双包构建签名校验 → 三端同步发布
 #
 # 安全约束:
-#   1. secrets 挂 Environment 'production', 部署策略仅允许 refs/tags/* (外部 PR 永远拿不到)
-#   2. 触发仅为 tag push(需仓库写权限)与手动 workflow_dispatch
-#   3. 不使用 pull_request_target; 第三方 action 全部钉 commit SHA; 显式最小 permissions
-#
-# 同源双包规则:
-#   tag 无 -api102 → 稳定版发版: 同源一次编译 native .so 并同时签出 legacy(vc) + api102(1000+vc) 双包
-#                     （任一变体编译/验签/纯净度/单测失败即硬性中止，绝不静默发残包）
-#   tag 含 -api102 → 仅构建并发布 api102 预览版包
+#   1. 触发仅为写权限维护者的 tag push 与手动 workflow_dispatch（外部 fork PR 永远拿不到任何 secrets）
+#   2. 不使用 pull_request_target; 第三方 action 全部钉 commit SHA; 显式最小 permissions
+#   3. 网页输入全部通过环境变量传入 Python，杜绝 shell 注入；双包编译/验签/单测全部通过后才向 main 提交版本号与 tag
 name: publish
 
 on:
@@ -16,15 +16,32 @@ on:
     tags: ['[0-9]*-*']
   workflow_dispatch:
     inputs:
-      tag:
-        description: '要发布的 tag (如 42-1.8.20)'
-        required: true
+      changelog:
+        description: '更新说明 (多条用 ｜ 分隔；留空则自动汇总上次发版以来的提交标题)'
+        required: false
+        default: ''
+        type: string
+      new_version:
+        description: '新版本号 (如 1.8.20；留空则自动将当前版本号末位 +1)'
+        required: false
+        default: ''
+        type: string
       dry_run:
-        description: '演练模式(不真发布)'
+        description: '演练模式 (勾选=仅编译验签跑单测不改分支不发版；不勾选=正式自动升版并三端发布)'
+        required: false
+        default: false
         type: boolean
-        default: true
+      existing_tag:
+        description: '重发已有 tag (仅补发历史 tag 时填，如 41-1.8.19；正常发新版请留空)'
+        required: false
+        default: ''
+        type: string
 
 permissions: {}
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -37,29 +54,87 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: 解析 tag 与目标线
-        id: meta
+      - name: 确定发版模式与检出分支/标签
+        id: init
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_Full: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_EXISTING_TAG: ${{ inputs.existing_tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          case "$TAG" in
-            *-api102) LINE=api102; VER_FILE=version-api102.json ;;
-            *)        LINE=legacy; VER_FILE=version.json ;;
-          esac
-          VC="${TAG%%-*}"; VN="${TAG#*-}"
-          BASE_VN="${VN%-api102}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "vc=$VC" >> "$GITHUB_OUTPUT"
-          echo "vn=$VN" >> "$GITHUB_OUTPUT"
-          echo "base_vn=$BASE_VN" >> "$GITHUB_OUTPUT"
-          echo "line=$LINE" >> "$GITHUB_OUTPUT"
-          echo "ver_file=$VER_FILE" >> "$GITHUB_OUTPUT"
-          echo "TAG=$TAG VC=$VC VN=$VN LINE=$LINE VER_FILE=$VER_FILE"
+          if [ "$EVENT_NAME" = "push" ]; then
+            MODE="tag"
+            CHECKOUT_REF="$REF_NAME"
+          elif [ -n "${INPUT_EXISTING_TAG// /}" ]; then
+            MODE="tag"
+            CHECKOUT_REF="${INPUT_EXISTING_TAG// /}"
+          else
+            if [ "$INPUT_DRY_RUN" != "true" ] && [ "$REF_Full" != "refs/heads/main" ]; then
+              echo "ERROR: 正式网页一键升版必须在 main 分支上运行（当前 ref=$REF_Full）" >&2
+              exit 1
+            fi
+            MODE="bump"
+            CHECKOUT_REF="$REF_Full"
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=$CHECKOUT_REF" >> "$GITHUB_OUTPUT"
+          echo "MODE=$MODE CHECKOUT_REF=$CHECKOUT_REF"
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: ${{ steps.init.outputs.checkout_ref }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: 自动递增版本号或校验已有 Tag 版本一致性
+        id: meta
+        env:
+          MODE: ${{ steps.init.outputs.mode }}
+          CHECKOUT_REF: ${{ steps.init.outputs.checkout_ref }}
+          INPUT_NEW_VERSION: ${{ inputs.new_version }}
+          INPUT_CHANGELOG: ${{ inputs.changelog }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$MODE" = "bump" ]; then
+            EXTRA_ARGS=()
+            if [ "$INPUT_DRY_RUN" = "true" ]; then
+              EXTRA_ARGS+=(--allow-empty-changelog)
+            fi
+            python3 scripts/bump_version_files.py \
+              --version "$INPUT_NEW_VERSION" \
+              --changelog "$INPUT_CHANGELOG" \
+              "${EXTRA_ARGS[@]}" \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            TAG="$CHECKOUT_REF"
+            case "$TAG" in
+              *-api102) LINE=api102; VER_FILE=version-api102.json ;;
+              *)        LINE=legacy; VER_FILE=version.json ;;
+            esac
+            VC="${TAG%%-*}"; VN="${TAG#*-}"
+            BASE_VN="${VN%-api102}"
+            python3 - "$TAG" "$VC" "$VN" "$VER_FILE" <<'PY'
+          import json, sys
+          tag, vc, vn, ver_file = sys.argv[1:5]
+          data = json.load(open(ver_file, encoding="utf-8"))
+          if str(data.get("versionCode")) != vc or str(data.get("versionName")) != vn:
+              sys.stderr.write(
+                  f"ERROR: 标签 {tag} 与仓库内 {ver_file} ({data.get('versionCode')}/{data.get('versionName')}) 不一致！\n"
+                  "网页发新版请直接使用 Actions -> publish -> Run workflow 一键自动升版，不要在 Releases 页面手建未改版本号的空 tag。\n"
+              )
+              sys.exit(1)
+          PY
+            SUMMARY="$(python3 -c "import json,sys;d=json.load(open(sys.argv[1],encoding='utf-8'));print(d['changelog'].split('\n')[0].lstrip('· ').strip())" "$VER_FILE")"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "vc=$VC" >> "$GITHUB_OUTPUT"
+            echo "vn=$VN" >> "$GITHUB_OUTPUT"
+            echo "base_vn=$BASE_VN" >> "$GITHUB_OUTPUT"
+            echo "line=$LINE" >> "$GITHUB_OUTPUT"
+            echo "ver_file=$VER_FILE" >> "$GITHUB_OUTPUT"
+            echo "summary=$SUMMARY" >> "$GITHUB_OUTPUT"
+            echo "TAG=$TAG VC=$VC VN=$VN LINE=$LINE VER_FILE=$VER_FILE"
+          fi
 
       - uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
         with: { distribution: temurin, java-version: '17' }
@@ -108,17 +183,40 @@ jobs:
       - name: Generate release notes
         run: |
           bash scripts/ci/gen_notes.sh "${{ steps.meta.outputs.tag }}" dist/ > dist/RELEASE_NOTES.md
-          head -30 dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md
+
+      - name: Commit version bump & push tag to main
+        if: ${{ steps.init.outputs.mode == 'bump' && !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VN: ${{ steps.meta.outputs.vn }}
+          VC: ${{ steps.meta.outputs.vc }}
+          API102_VC: ${{ steps.meta.outputs.api102_vc }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/src/main/AndroidManifest.xml \
+                  app/src/main/java/com/chekayo/feishuantirecall/AntiRecall.java \
+                  app/src/main/java/com/chekayo/feishuantirecall/ModuleBuild.java \
+                  version.json version-api102.json
+          git commit -m "chore(release): v${VN} (vc ${VC} / api102 ${API102_VC})"
+          git tag "$TAG"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push origin HEAD:refs/heads/main
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push origin "refs/tags/${TAG}"
 
       - name: Publish (main repo)
         if: ${{ github.event_name == 'push' || !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VN: ${{ steps.meta.outputs.vn }}
+          SUMMARY: ${{ steps.meta.outputs.summary }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
-              -t "${{ steps.meta.outputs.vn }} · $(python3 -c "import json;d=json.load(open('${{ steps.meta.outputs.ver_file }}'));print(d['changelog'].split(chr(10))[0].lstrip('· '))")" \
+              -t "${VN} · ${SUMMARY}" \
               -F dist/RELEASE_NOTES.md \
               ${{ steps.meta.outputs.line == 'api102' && '--prerelease' || '' }}
           fi
@@ -133,13 +231,15 @@ jobs:
         if: ${{ github.event_name == 'push' || !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.MARKET_PAT }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VN: ${{ steps.meta.outputs.vn }}
+          SUMMARY: ${{ steps.meta.outputs.summary }}
         run: |
-          SUMMARY="$(python3 -c "import json;d=json.load(open('${{ steps.meta.outputs.ver_file }}'));print(d['changelog'].split(chr(10))[0].lstrip('· '))")"
           if [ "${{ steps.meta.outputs.line }}" = legacy ]; then
-            bash scripts/ci/market_sync.sh "${{ steps.meta.outputs.tag }}" "${{ steps.meta.outputs.vn }}" \
+            bash scripts/ci/market_sync.sh "$TAG" "$VN" \
               dist/feishukit-*-legacy.apk dist/feishukit-*-api102.apk dist/RELEASE_NOTES.md "$SUMMARY"
           else
-            bash scripts/ci/market_sync.sh "${{ steps.meta.outputs.tag }}" "${{ steps.meta.outputs.vn }}" \
+            bash scripts/ci/market_sync.sh "$TAG" "$VN" \
               - dist/feishukit-*.apk dist/RELEASE_NOTES.md "$SUMMARY"
           fi
 
@@ -147,8 +247,9 @@ jobs:
         if: ${{ github.event_name == 'push' || !inputs.dry_run }}
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          bash scripts/ci/gen_tg_notes.sh "${{ steps.meta.outputs.tag }}" > dist/tg_announce.html
+          bash scripts/ci/gen_tg_notes.sh "$TAG" > dist/tg_announce.html
           if [ "${{ steps.meta.outputs.line }}" = legacy ]; then
             L=$(ls dist/feishukit-*-legacy.apk); A=$(ls dist/feishukit-*-api102.apk)
             bash scripts/ci/tg_publish.sh "$L" "$A" dist/tg_announce.html
@@ -157,6 +258,7 @@ jobs:
           fi
 
       - name: Attest build provenance (SLSA)
+        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: 'dist/*.apk'
@@ -164,4 +266,4 @@ jobs:
       - name: Dry-run summary
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
-          echo "DRY-RUN 完成：同源双包构建、验签、纯净度校验与全量单测已执行，发布步骤跳过(dry_run=true)"
+          echo "DRY-RUN 完成：目标 tag=${{ steps.meta.outputs.tag }} 同源双包构建、正式密钥验签、DEX纯净度校验与全量单测已全部通过，未改写 main 且未对外发布(dry_run=true)"

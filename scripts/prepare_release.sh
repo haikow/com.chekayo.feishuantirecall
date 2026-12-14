@@ -1,24 +1,30 @@
 #!/usr/bin/env bash
-# 维护者一键发版准备脚本（单一版本源自动派生 legacy + api102 全部版本文件 + 双包编译校验 + 全量单测 + 打 tag）
+# 维护者本地一键发版准备脚本（与云端 Actions 网页一键发版共用 scripts/bump_version_files.py）
 #
 # 用法:
-#   scripts/prepare_release.sh <新版本号, 如 1.8.20> "<更新说明(多条用 \n 分隔)>" [--push]
-#
-# 动作:
-#   1. 自动读取当前 versionCode 并 +1（api102 自动派生 1000 + vc 及 <vn>-api102）
-#   2. 同步更新 AndroidManifest.xml、AntiRecall.java、ModuleBuild.java、version.json、version-api102.json
-#   3. 执行 ./build.sh all + verify_dual_apks.sh + run_unit_tests.sh 确保双包零误差
-#   4. 创建发版 commit 与 tag <vc>-<vn>（默认留在本地，传 --push 时才推送到 origin 触发三端自动发布）
+#   scripts/prepare_release.sh [新版本号, 留空自动末位+1] ["更新说明(留空自动汇总提交)"] [--push]
+#   示例:
+#     scripts/prepare_release.sh --push
+#     scripts/prepare_release.sh 1.8.20 "· 更新点1\n· 更新点2" --push
 set -euo pipefail
 
-NEW_VN="${1:?用法: $0 <新版本号, 如 1.8.20> \"<更新说明>\" [--push]}"
-CHANGELOG="${2:?请提供更新说明文本}"
-DO_PUSH="${3:-}"
+NEW_VN=""
+CHANGELOG=""
+DO_PUSH=""
 
-if [[ "$NEW_VN" == *-api102 ]]; then
-  echo "ERROR: 请传入主版本号（如 1.8.20），脚本会自动派生 ${NEW_VN}" >&2
-  exit 1
-fi
+for arg in "$@"; do
+  if [[ "$arg" == "--push" ]]; then
+    DO_PUSH="--push"
+  elif [[ -z "$NEW_VN" && "$arg" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-api102)?$ ]]; then
+    NEW_VN="$arg"
+  elif [[ -z "$CHANGELOG" ]]; then
+    CHANGELOG="$arg"
+  else
+    echo "ERROR: 未知或重复参数: $arg" >&2
+    echo "用法: $0 [新版本号, 如 1.8.20] [\"更新说明\"] [--push]" >&2
+    exit 1
+  fi
+done
 
 PROJ="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJ"
@@ -28,77 +34,33 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
-CUR_VC="$(grep -oE 'android:versionCode="[0-9]+"' app/src/main/AndroidManifest.xml | head -1 | grep -oE '[0-9]+')"
-NEW_VC="$((CUR_VC + 1))"
-API102_VC="$((1000 + NEW_VC))"
-API102_VN="${NEW_VN}-api102"
-TAG="${NEW_VC}-${NEW_VN}"
+META_FILE="$(mktemp)"
+trap 'rm -f "$META_FILE"' EXIT
 
-echo "== [1/4] 更新单一版本源及派生清单: v${NEW_VN} (legacy vc=${NEW_VC} / api102 vc=${API102_VC}) =="
-python3 - "$NEW_VC" "$NEW_VN" "$API102_VC" "$API102_VN" "$TAG" "$CHANGELOG" <<'PY'
-import json
-import pathlib
-import re
-import sys
+echo "== [1/4] 自动递增并同步 5 处版本清单 =="
+python3 scripts/bump_version_files.py \
+  --root "$PROJ" \
+  --version "$NEW_VN" \
+  --changelog "$CHANGELOG" \
+  --github-output "$META_FILE"
 
-vc, vn, api_vc, api_vn, tag, raw_chg = sys.argv[1:7]
-vc_int, api_vc_int = int(vc), int(api_vc)
-chg = raw_chg.replace("\\n", "\n").strip()
-
-# 1. app/src/main/AndroidManifest.xml
-mf = pathlib.Path("app/src/main/AndroidManifest.xml")
-mf_text = mf.read_text(encoding="utf-8")
-mf_text = re.sub(r'android:versionCode="\d+"', f'android:versionCode="{vc}"', mf_text, count=1)
-mf_text = re.sub(r'android:versionName="[^"]+"', f'android:versionName="{vn}"', mf_text, count=1)
-mf.write_text(mf_text, encoding="utf-8")
-
-# 2. AntiRecall.java
-ar = pathlib.Path("app/src/main/java/com/chekayo/feishuantirecall/AntiRecall.java")
-ar_text = ar.read_text(encoding="utf-8")
-ar_text = re.sub(r'MODULE_VERSION\s*=\s*"[^"]+"', f'MODULE_VERSION = "{vn}"', ar_text, count=1)
-ar_text = re.sub(r'MODULE_VERSION_CODE\s*=\s*\d+', f'MODULE_VERSION_CODE = {vc}', ar_text, count=1)
-ar.write_text(ar_text, encoding="utf-8")
-
-# 3. ModuleBuild.java
-mb = pathlib.Path("app/src/main/java/com/chekayo/feishuantirecall/ModuleBuild.java")
-mb_text = mb.read_text(encoding="utf-8")
-mb_text = re.sub(r'VERSION\s*=\s*"[^"]+"', f'VERSION = "{vn}"', mb_text, count=1)
-mb_text = re.sub(r'VERSION_CODE\s*=\s*\d+', f'VERSION_CODE = {vc}', mb_text, count=1)
-mb_text = re.sub(r'BUILD\s*=\s*"[^"]+"', f'BUILD = "{vn}-release"', mb_text, count=1)
-mb.write_text(mb_text, encoding="utf-8")
-
-# 4. version.json & version-api102.json
-def update_vjson(path_str, code, name, apk_name):
-    p = pathlib.Path(path_str)
-    data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-    data["versionCode"] = code
-    data["versionName"] = name
-    base_dl = f"https://github.com/haikow/com.chekayo.feishuantirecall/releases/download/{tag}/{apk_name}"
-    data["download"] = f"https://gh-proxy.com/{base_dl}"
-    data["downloads"] = [
-        f"https://gh-proxy.com/{base_dl}",
-        f"https://ghproxy.net/{base_dl}",
-        base_dl,
-    ]
-    data["changelog"] = chg
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-update_vjson("version.json", vc_int, vn, f"feishukit-{vn}-legacy.apk")
-update_vjson("version-api102.json", api_vc_int, api_vn, f"feishukit-{vn}-api102.apk")
-PY
+TAG="$(grep '^tag=' "$META_FILE" | cut -d= -f2-)"
+FINAL_VN="$(grep '^vn=' "$META_FILE" | cut -d= -f2-)"
+FINAL_VC="$(grep '^vc=' "$META_FILE" | cut -d= -f2-)"
+API102_VC="$(grep '^api102_vc=' "$META_FILE" | cut -d= -f2-)"
 
 echo "== [2/4] 同源双包编译 + DEX 纯净度静态验证 + 全量单元测试 =="
 ./build.sh all
 bash scripts/ci/verify_dual_apks.sh feishu-antirecall.apk feishu-antirecall-api102.apk
 bash scripts/ci/run_unit_tests.sh
-rm -f feishu-antirecall.apk feishu-antirecall.apk.idsig feishu-antirecall-api102.apk feishu-antirecall-api102.apk.idsig
+rm -rf build debug.keystore feishu-antirecall*.apk*
 
 echo "== [3/4] 提交版本变更并创建标签 ${TAG} =="
 git add app/src/main/AndroidManifest.xml \
         app/src/main/java/com/chekayo/feishuantirecall/AntiRecall.java \
         app/src/main/java/com/chekayo/feishuantirecall/ModuleBuild.java \
         version.json version-api102.json
-git commit -m "chore(release): v${NEW_VN} (vc ${NEW_VC} / api102 ${API102_VC})"
+git commit -m "chore(release): v${FINAL_VN} (vc ${FINAL_VC} / api102 ${API102_VC})"
 git tag "$TAG"
 
 if [[ "$DO_PUSH" == "--push" ]]; then

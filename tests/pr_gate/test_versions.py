@@ -132,6 +132,90 @@ class VersionGateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "version-api102.json"):
             self.check(bad_derived, modern=False)
 
+    def test_bump_version_files_auto_patch_and_changelog_formats(self):
+        import importlib.util
+        import json
+        import pathlib
+        import subprocess
+        import tempfile
+
+        spec = importlib.util.spec_from_file_location(
+            "bump_version_files",
+            pathlib.Path(__file__).resolve().parents[2] / "scripts" / "bump_version_files.py",
+        )
+        bumper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bumper)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "app/src/main/java/com/chekayo/feishuantirecall").mkdir(parents=True)
+            (root / "app/src/main/AndroidManifest.xml").write_text(
+                '<manifest package="com.chekayo.feishuantirecall"\n'
+                '    android:versionCode="41"\n'
+                '    android:versionName="1.8.19">\n</manifest>\n',
+                encoding="utf-8",
+            )
+            (root / "app/src/main/java/com/chekayo/feishuantirecall/AntiRecall.java").write_text(
+                'public class AntiRecall {\n'
+                '    static final String MODULE_VERSION = "1.8.19";\n'
+                '    static final int MODULE_VERSION_CODE = 41;\n}\n',
+                encoding="utf-8",
+            )
+            (root / "app/src/main/java/com/chekayo/feishuantirecall/ModuleBuild.java").write_text(
+                'final class ModuleBuild {\n'
+                '    static final String VERSION = "1.8.19";\n'
+                '    static final int VERSION_CODE = 41;\n'
+                '    static final String BUILD = "1.8.19-release";\n}\n',
+                encoding="utf-8",
+            )
+            (root / "version.json").write_text(
+                '{"versionCode": 41, "versionName": "1.8.19", "changelog": "old"}\n',
+                encoding="utf-8",
+            )
+            (root / "version-api102.json").write_text(
+                '{"versionCode": 1041, "versionName": "1.8.19-api102", "changelog": "old"}\n',
+                encoding="utf-8",
+            )
+
+            subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "Tester"], check=True)
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "chore(release): v1.8.19"], check=True)
+            subprocess.run(["git", "-C", str(root), "tag", "41-1.8.19"], check=True)
+
+            # 1) No new commit & empty changelog -> fail closed
+            with self.assertRaisesRegex(ValueError, "更新说明为空"):
+                bumper.bump_all(root, requested_vn="", raw_changelog="", allow_empty_fallback=False)
+
+            # 2) Add a feature commit -> auto patch +1 & auto changelog extraction
+            (root / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "fix: 修复资料卡显示问题"], check=True)
+
+            meta = bumper.bump_all(root, requested_vn="", raw_changelog="", allow_empty_fallback=False)
+            self.assertEqual(meta["vc"], 42)
+            self.assertEqual(meta["api102_vc"], 1042)
+            self.assertEqual(meta["vn"], "1.8.20")
+            self.assertEqual(meta["tag"], "42-1.8.20")
+            self.assertEqual(meta["changelog"], "· fix: 修复资料卡显示问题")
+
+            v_legacy = json.loads((root / "version.json").read_text(encoding="utf-8"))
+            v_api102 = json.loads((root / "version-api102.json").read_text(encoding="utf-8"))
+            self.assertEqual(v_legacy["versionCode"], 42)
+            self.assertEqual(v_legacy["versionName"], "1.8.20")
+            self.assertEqual(v_api102["versionCode"], 1042)
+            self.assertEqual(v_api102["versionName"], "1.8.20-api102")
+            self.assertIn("/releases/tag/42-1.8.20", v_legacy["download"])
+
+            # 3) Multi-bullet single-line web input separated by ｜
+            meta2 = bumper.bump_all(root, requested_vn="v1.9.0", raw_changelog="修复A ｜ 新增B", allow_empty_fallback=False)
+            self.assertEqual(meta2["vc"], 43)
+            self.assertEqual(meta2["vn"], "1.9.0")
+            self.assertEqual(meta2["changelog"], "· 修复A\n· 新增B")
+            with self.assertRaisesRegex(ValueError, "必须大于当前版本号"):
+                bumper.bump_all(root, requested_vn="1.8.99", raw_changelog="x")
+
 
 if __name__ == "__main__":
     unittest.main()
