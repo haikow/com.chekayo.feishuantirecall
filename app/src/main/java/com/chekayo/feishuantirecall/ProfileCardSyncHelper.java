@@ -822,7 +822,34 @@ public final class ProfileCardSyncHelper {
     }
 
     private static String asTrimmedString(Object v) {
-        return v == null ? "" : String.valueOf(v).trim();
+        if (v == null) return "";
+        if (v instanceof CharSequence || v instanceof Number || v instanceof Boolean || v instanceof Enum) {
+            return String.valueOf(v).trim();
+        }
+        // 兼容飞书 Wire PB I18nVal 包装对象（如 UserInfo.tenant_name: {default_val, i18n_vals}）
+        Object i18nMapObj = getFieldValue(v, "i18n_vals");
+        if (i18nMapObj instanceof Map) {
+            Map<?, ?> m = (Map<?, ?>) i18nMapObj;
+            for (String lang : new String[]{"zh_cn", "zh_CN", "zh_hk", "en_us"}) {
+                Object hit = m.get(lang);
+                if (hit instanceof CharSequence && ((CharSequence) hit).length() > 0) {
+                    return hit.toString().trim();
+                }
+            }
+            for (Object val : m.values()) {
+                if (val instanceof CharSequence && ((CharSequence) val).length() > 0) {
+                    String s = val.toString().trim();
+                    if (!s.isEmpty()) return s;
+                }
+            }
+        }
+        Object defVal = getFieldValue(v, "default_val");
+        if (defVal instanceof CharSequence) {
+            String s = defVal.toString().trim();
+            if (!s.isEmpty()) return s;
+        }
+        String raw = String.valueOf(v).trim();
+        return ProfileBulk.isJavaObjectToString(raw) ? "" : raw;
     }
 
     private static boolean asBoolean(Object v) {

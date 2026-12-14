@@ -889,14 +889,25 @@ public final class ArchiveMigrationRegressionTest {
         }
     }
 
+    public static final class FakePbI18nVal {
+        public final String default_val;
+        public final java.util.Map<String, String> i18n_vals;
+        FakePbI18nVal(String def, String zhCn) {
+            this.default_val = def;
+            java.util.Map<String, String> m = new java.util.HashMap<String, String>();
+            if (zhCn != null) m.put("zh_cn", zhCn);
+            this.i18n_vals = m;
+        }
+    }
+
     public static final class FakePbUserInfo {
         public final String user_id;
         public final String user_name;
         public final String tenant_id;
-        public final String tenant_name;
+        public final Object tenant_name;
         public final Boolean is_resigned;
         public final Boolean is_frozen;
-        FakePbUserInfo(String uid, String name, String tenantId, String tenantName,
+        FakePbUserInfo(String uid, String name, String tenantId, Object tenantName,
                        boolean resigned, boolean frozen) {
             this.user_id = uid;
             this.user_name = name;
@@ -923,6 +934,16 @@ public final class ArchiveMigrationRegressionTest {
                             && ProfileCardSyncHelper.isResignedBadgeText("Account deactivated")
                             && !ProfileCardSyncHelper.isResignedBadgeText("离职交接组"),
                     "isResignedBadgeText accurately matches resigned badges without false-matching department names");
+
+            // Verify Wire PB I18nVal extraction for tenant_name and rejection of ClassName@hex strings
+            String bogusToString = "com.bytedance.lark.pb.contact.v2.GetUserProfileResponse$I18nVal@2606cbc";
+            check(!ProfileBulk.isValidCompany(bogusToString),
+                    "isValidCompany rejects Java Object.toString() PB wrapper strings");
+            JSONObject i18nParsed = ProfileCardSyncHelper.parseUserProfileResponseObject("7199",
+                    new FakePbUserProfileResponse(new FakePbUserInfo(
+                            "7199", "测试员工", "9001", new FakePbI18nVal("SampleCorpEN", "示例企业甲"), false, false)));
+            check(i18nParsed != null && "示例企业甲".equals(i18nParsed.optString("company")),
+                    "parseUserProfileResponseObject unwraps I18nVal tenant_name to localized string");
 
             JSONObject uiActive = ProfileCardSyncHelper.parseUiTexts(
                     Arrays.asList("张三", "部门", "平台研发", "基础架构", "备注", "加载失败，请稍后重试"),

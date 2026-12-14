@@ -296,8 +296,14 @@ public class ProfileBulk {
         return true;
     }
 
+    /** 识别 Java 默认 Object.toString() 类名@哈希（如 GetUserProfileResponse$I18nVal@2606cbc）。 */
+    static boolean isJavaObjectToString(String s) {
+        if (s == null || s.indexOf('@') <= 0 || s.indexOf('.') <= 0) return false;
+        return s.matches("^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_$]+)+@[0-9a-fA-F]{4,}$");
+    }
+
     static boolean isValidCompany(String s) {
-        return isPrintableText(s) && s.length() <= 128;
+        return isPrintableText(s) && s.length() <= 128 && !isJavaObjectToString(s);
     }
 
     static int parseChatterType(String raw) {

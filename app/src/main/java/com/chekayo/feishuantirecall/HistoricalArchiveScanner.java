@@ -759,6 +759,7 @@ public final class HistoricalArchiveScanner {
             String tenant = normalizeTenant(pr.optString("tenant_id", ""));
             if (tenant.isEmpty() || "1".equals(tenant)) continue;
             String company = pr.optString("company", "").trim();
+            if (!ProfileBulk.isValidCompany(company)) company = "";
             if (!ProfileBulk.isValidCompany(company)) continue;
             Map<String, Integer> map = votes.get(tenant);
             if (map == null) {
@@ -790,7 +791,9 @@ public final class HistoricalArchiveScanner {
         while (it.hasNext()) {
             JSONObject row = records.optJSONObject(it.next());
             if (row == null) continue;
-            if (!row.optString("company", "").isEmpty()) continue;
+            String existingComp = row.optString("company", "");
+            if (ProfileBulk.isValidCompany(existingComp)) continue;
+            if (!existingComp.isEmpty()) row.remove("company");
             String tenant = normalizeTenant(row.optString("tenant_id", ""));
             String inferred = tenantCompanies.get(tenant);
             if (inferred != null && !inferred.isEmpty()) {

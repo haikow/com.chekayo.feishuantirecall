@@ -988,6 +988,7 @@ final class DataViews {
             if (name.isEmpty()) name = uid;
             String enName = firstNonEmptyField(r, pr, "en_us_name");
             String company = firstNonEmptyField(pr, r, "company");
+            if (!ProfileBulk.isValidCompany(company)) company = "";
             String dept = firstNonEmptyField(pr, r, "department");
             String email = firstNonEmptyField(pr, r, "email");
             String empId = firstNonEmptyField(pr, r, "employee_id");
@@ -1312,7 +1313,8 @@ final class DataViews {
             sb.append(pr.optLong("basic_verified_at") > 0 ? "（基础信息已接口核验）" : "（保留历史记录）");
         }
 
-        appendDetailField(sb, "公司", firstNonEmptyField(pr, resignedEntry, "company"));
+        String detailCompany = firstNonEmptyField(pr, resignedEntry, "company");
+        appendDetailField(sb, "公司", ProfileBulk.isValidCompany(detailCompany) ? detailCompany : "");
         appendDetailField(sb, "部门", firstNonEmptyField(pr, resignedEntry, "department"));
         appendDetailField(sb, "职务", firstNonEmptyField(pr, resignedEntry, "position"));
         appendDetailField(sb, "工号", firstNonEmptyField(pr, resignedEntry, "employee_id"));
@@ -1693,6 +1695,7 @@ final class DataViews {
 
             String name = pr.optString("name", uid);
             String company = pr.optString("company", "");
+            if (!ProfileBulk.isValidCompany(company)) company = "";
             StringBuilder hay = new StringBuilder(name).append(' ').append(uid)
                     .append(' ').append(pr.optString("en_us_name", ""))
                     .append(' ').append(pr.optString("department", ""))
