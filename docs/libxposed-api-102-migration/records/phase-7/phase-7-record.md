@@ -3,13 +3,13 @@
 - 日期：2026-10-06
 - 分支：`libxposed-api-102-migration`（基线：阶段 6 审计入档 commit `7b1583c`）
 - 执行文档：[08-device-regression.md](../../08-device-regression.md)
-- 模块安装包：阶段 6 产物原包直接安装（**未重新构建**），`feishu-antirecall.apk` 1537004 字节，SHA-256 `0bd9786b53dc7dfacd1e78dac39c6fc228368e812747073cc6606b85e6a132af`，签名证书 `7c20f829…`（与基线/EXPECTED_SIG 一致），versionName 1.8.9 / versionCode 31 未动。
+- 模块安装包：阶段 6 产物原包直接安装（**未重新构建**），`feishu-antirecall.apk` 1537004 字节，SHA-256 `<校验值已省略>`，签名证书 `<证书指纹已省略>`（与基线/EXPECTED_SIG 一致），versionName 1.8.9 / versionCode 31 未动。
 
 ## 0. 环境信息（详见 device-env.txt）
 
 | 项 | 值 |
 |---|---|
-| 设备 | Xiaomi 15 Pro（2410DPN6CC），HyperOS，Android 17 / SDK 37 |
+| 设备 | 测试设备（型号已脱敏），HyperOS，Android 17 / SDK 37 |
 | Root / 框架 | KernelSU + LSPosed v2.2.1 (7912, zygisk_lsposed) |
 | 目标应用 | `com.ss.android.lark` 飞书 **8.1.12**（8011250），targetSdk 35 |
 | 国际版 `com.larksuite.suite` | 未安装 → 按 08 文档出口条款**记录未测试** |
@@ -60,7 +60,7 @@ restart3 时点逐进程记录：
 | 审计屏蔽 | `restricted.writeData` + `restricted.auditManager` installed | ✓ 操作全程正常；总闸双保险在 8.1.12 实际类上挂载成功（writeData#0 + auditManager#0）；诊断日志未开故无 `已拦下` 行 |
 | 设置入口 | `fucklarksettings.settingpage` installed | ✓ 模块卡片可见、可打开进模块设置页；「高级设置卡片已注入」日志 ×4 |
 | ProfileCapture | `profilecapture.onCreate` installed | ✓ `归档资料` ×8 生效，多目标按 uid 去重合并（累计递增），日志已整体脱敏 |
-| 离职统计 | native dump 全链路真机跑通：离职快照 59 行、V3 富资料 369 行、全量花名册 660 行，JSON 落盘 `files/accounts/<uid-hash>/resign_tracker/`（路径按目标包+账号隔离） | ✓ 本轮观察到两个账号（工作号+小号）各自独立目录与快照，账号隔离真机验证 |
+| 离职统计 | native dump 全链路真机跑通：离职快照、历史富资料与全量名册均已验证（真实人数已省略），JSON 落盘 `files/accounts/<uid-hash>/resign_tracker/`（路径按目标包+账号隔离） | ✓ 本轮观察到不同测试身份各自独立目录与快照，账号隔离真机验证 |
 | 下载镜像 | `dlmirror.mustacheFormat` installed + FileObserver 已监听 `Android/data/com.ss.android.lark/files/Lark/download` | ✓ `[dl] 已另存到系统下载` ×1，公共 Download 出现副本 |
 
 ### 3.1 防已读 / 回复已读窗口 行为层验证（2026-10-06 01:24~01:35，真机实测三轮）

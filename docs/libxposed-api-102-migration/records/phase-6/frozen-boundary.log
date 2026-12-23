@@ -48,11 +48,11 @@ index cb4b0a3..4d28334 100644
 ## 6. AntiRecall 内置版本常量（README §1.2 要求不变）
 57:    static final String MODULE_VERSION = "1.8.9";
 58:    static final int MODULE_VERSION_CODE = 31;   // 与 AndroidManifest versionCode 同步; 更新检查比对用
-64:    static final String EXPECTED_SIG = "7c20f829bb61d2758f203130b6e3f5ef0d00141def1bd383c11efeeee23ac81d";
+64:    static final String EXPECTED_SIG = "<校验值已省略>";
 --- 当前 ---
 55:    static final String MODULE_VERSION = "1.8.9";
 56:    static final int MODULE_VERSION_CODE = 31;   // 与 AndroidManifest versionCode 同步; 更新检查比对用
-62:    static final String EXPECTED_SIG = "7c20f829bb61d2758f203130b6e3f5ef0d00141def1bd383c11efeeee23ac81d";
+62:    static final String EXPECTED_SIG = "<校验值已省略>";
 
 ## 7. 构建脚本自身改动（迁移引入, 明细见 build-scripts-diff-vs-main.diff）
  build.ps1 | 36 ++++++++++++++++++++++++++++++------

@@ -17,7 +17,7 @@
 | 工具 | 路径/版本 |
 |---|---|
 | JDK | Android Studio jbr，javac 21.0.10 |
-| Android SDK | `C:\Users\Weirdo\AppData\Local\Android\Sdk` |
+| Android SDK | `<用户目录>\AppData\Local\Android\Sdk` |
 | Build-Tools | 37.0.0 |
 | android.jar | platforms/android-37.0 |
 | NDK | 29.0.14206865（完整 native 重编译，非复用 so 模式） |
@@ -34,9 +34,9 @@
 | versionName | 1.8.9（Manifest 与 version.json 一致；MODULE_VERSION/MODULE_VERSION_CODE 同步） |
 | 包名 | com.chekayo.feishuantirecall |
 | minSdk / targetSdk | 22 / 34（aapt2 badging 实测） |
-| APK SHA-256 | `f331203f3a4646770e8d974c4d945a0bc08c7669a672820c9871b0eda8df6a5f` |
+| APK SHA-256 | `<校验值已省略>` |
 | 签名方案 | V3.0 |
-| 证书 SHA-256 | `7c20f829bb61d2758f203130b6e3f5ef0d00141def1bd383c11efeeee23ac81d`（= 源码 `AntiRecall.EXPECTED_SIG`，签名自校验通过的前提） |
+| 证书 SHA-256 | `<校验值已省略>`（= 源码 `AntiRecall.EXPECTED_SIG`，签名自校验通过的前提） |
 
 ### APK 内容清单（classes.dex / lib / assets）
 
@@ -61,7 +61,7 @@ com.chekayo.feishuantirecall.ProfileCapture
 
 按文档要求"不覆盖当前已验证的 APK"：构建前已把根目录旧产物备份到
 `tools/feishu-antirecall-baseline-v1.8.9-pre-migration.apk`（SHA-256
-`3a9256ce426fdaf4bc42b0ba3ca0c92c08df6b5ea2fdc9f2ec0c5c8b0563b2fe`，gitignore 覆盖，不入库）。
+`<校验值已省略>`，gitignore 覆盖，不入库）。
 注意：build.ps1 第 366 行会把签名产物直接写到仓库根 `feishu-antirecall.apk`，本阶段实际发生了一次覆盖（内容即基线构建本身，与备份仅 zip 时间戳差异）。
 
 ## 3. 与迁移相关的基线事实

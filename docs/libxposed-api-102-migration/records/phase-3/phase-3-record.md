@@ -104,7 +104,7 @@ startNative 的异常文案等）；javadoc 中保留的 legacy 对照字样属�
 ### 3. 完整构建 —— PASS
 
 - `./build.ps1` 全链路过（日志 [build.log.txt](build.log.txt)，中文 GBK 乱码为已知无害现象）。
-- APK `feishu-antirecall.apk` 1501KB；签名证书 SHA-256 `7c20f829…` 与基线一致。
+- APK `feishu-antirecall.apk` 1501KB；签名证书 SHA-256 `<证书指纹已省略>` 与基线一致。
 - APK 结构：`META-INF/xposed/` 三件套在根目录，`java_init.list` 内容为 FeishuKitModule，
   无 `assets/xposed_init`。
 

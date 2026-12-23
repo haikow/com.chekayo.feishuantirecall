@@ -67,7 +67,7 @@ module.prop `exceptionMode=protective` 单一来源兜底（阶段 1 已定，Ho
 | 独立编译门（全量源码，classpath 仅 android.jar + classes.jar，无任何 stubs） | PASS（6 断言） | `standalone-compile.log` / `check-hook-standalone.sh` |
 | 宿主行为测试（迁移后回调语义，fake Chain/框架） | **24/24 PASS** | `behavior-test.log` / `check-hook-behavior.sh` + `workbench/HookMigrationBehaviorTest.java` |
 | 阶段 3 入口生命周期回归（全量编译 32 断言） | PASS | `phase3-regression.log` |
-| build.ps1 全链路 | PASS，APK 1501KB，证书 `7c20f829…` 与基线一致 | `build.log.txt` |
+| build.ps1 全链路 | PASS，APK 1501KB，证书 `<证书指纹已省略>` 与基线一致 | `build.log.txt` |
 | DEX legacy 计数（对照阶段 0 基线 9/1/1/3） | **de/robv=0, XposedBridge=0, XposedHelpers=0, XC_MethodHook=0, XC_LoadPackage=0, IXposedHook=0, xposed_init=0** | 本记录 §1（`grep -ac` 实测） |
 | APK 结构 | classes.dex / 双 so / META-INF/xposed 三件套在位，无 xposed_init | 本记录 §1 |
 | native/jni + assets + version.json | 零 diff | `git status` 实测 |

@@ -54,4 +54,4 @@ native-code: 'arm64-v8a'
         A: http://schemas.android.com/apk/res/android:targetSdkVersion(0x01010270)=34
 
 # ===== 签名证书 (apksigner verify) =====
-V3.0 Signer: certificate SHA-256 digest: 7c20f829bb61d2758f203130b6e3f5ef0d00141def1bd383c11efeeee23ac81d
+V3.0 Signer: certificate SHA-256 digest: <校验值已省略>

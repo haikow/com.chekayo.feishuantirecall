@@ -86,7 +86,7 @@
 | 宿主行为测试（fake 框架：三类门控、闩幂等、延时任务计数归零、放行传门控结论、新代入口 bind+旧 handle 恰好各 unhook 一次+ModulePath+不分发、reload 后新包正常分发、bind 失败 fail-closed、同 loader 跨代拒绝保持；审计修复后新增：GateSnapshot 点时不变性与自洽、双写线程 4 万次 begin/end 压力下 2 万次快照零穿越+发布屏障 500 次零漏检+周期性入口门控决策与日志一致） | **49/49 PASS** | `behavior-test.log` / `check-hotreload-behavior.sh` + `workbench/HotReloadBehaviorTest.java` |
 | 阶段 3 入口生命周期回归（契约演进后 35 断言） | PASS | `phase3-regression.log` |
 | 阶段 4 行为测试 24 断言 + 独立编译门回归 | PASS | `phase4-regression.log` |
-| build.ps1 全链路 | PASS，APK 1501KB，证书 `7c20f829…` 与基线一致 | `build.log.txt` |
+| build.ps1 全链路 | PASS，APK 1501KB，证书 `<证书指纹已省略>` 与基线一致 | `build.log.txt` |
 | DEX legacy 计数 | de/robv=0, XposedBridge=0, XposedHelpers=0, XC_MethodHook=0, XC_LoadPackage=0, IXposedHook=0, xposed_init=0；`io/github/libxposed`=11 与阶段 4 持平；`HotReloadSafety`=5、`GateSnapshot`=2、`inspectReloadSafety`=1 处常量池引用 | 本记录 §1/§4（`grep -a -o \| wc -l` 实测） |
 | APK 结构 | classes.dex / 双 so / META-INF/xposed 三件套在位，无 xposed_init；minSdkVersion 29 / targetSdkVersion 34 | 本记录 §4 |
 | native/jni + assets + version.json + build.ps1/build.sh | 零 diff | `git status`/`git diff` 实测 |
@@ -130,7 +130,7 @@
 ### 修复后复验（全部 PASS）
 
 独立编译门 7 断言（F 为快照新口径）；行为测试 49/49；阶段 3 回归 35 断言；
-阶段 4 行为 24 断言 + 独立门回归；build.ps1 全链路（1501KB，证书 `7c20f829…` 与基线一致）；
+阶段 4 行为 24 断言 + 独立门回归；build.ps1 全链路（1501KB，证书 `<证书指纹已省略>` 与基线一致）；
 DEX 复扫 legacy 全 0、`io/github/libxposed`=11 持平；保护边界零 diff。日志已刷新归档。
 
 ### 第二轮（复审）：通过，允许进入阶段 6

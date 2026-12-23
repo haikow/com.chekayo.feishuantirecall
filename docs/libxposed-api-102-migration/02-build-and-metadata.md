@@ -23,7 +23,7 @@ build/libxposed/classes.jar
 ```text
 artifact: io.github.libxposed:api:102.0.0
 type: aar
-sha256: 423484a6e1807e7a423c4b88fcd8176d104318259d91791877fed88fe91479d0
+sha256: <校验值已省略>
 ```
 
 API 依赖只用于编译，不能进入最终模块 APK 的 DEX。

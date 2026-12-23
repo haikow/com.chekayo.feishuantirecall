@@ -1,5 +1,7 @@
 # libxposed API 102 迁移执行文档
 
+> 历史资料：本目录记录早期 API 102 迁移过程，保留原版本用于核对历史，不代表当前版本。当前发布说明见 [1.8.17 更新公告](../RELEASE_NOTES_1.8.17.md)。
+
 - **项目**：FeishuKit / `com.chekayo.feishuantirecall`
 - **目标**：从 legacy Xposed API 迁移到 libxposed API 102
 - **文档日期**：2026-10-05

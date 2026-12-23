@@ -96,7 +96,7 @@
 
 - `./build.ps1` 8 阶段全过，日志见 [build.log.txt](build.log.txt)（中文 GBK 乱码为已知无害现象）。
 - 产物 `feishu-antirecall.apk` 1497KB（阶段 1 为 1493KB，+4KB 即 5 个新类）；签名证书
-  SHA-256 `7c20f829…` 与基线一致。
+  SHA-256 `<证书指纹已省略>` 与基线一致。
 - APK 结构：`META-INF/xposed/` 三件套在根目录、无 `assets/xposed_init`（jar tf 核对）✅
 
 ### 3. DEX 对照（业务等价性证据）—— PASS
@@ -188,7 +188,7 @@
 - 独立编译门（[standalone-compile.log](standalone-compile.log)）：重跑 PASS，7 类编译、
   字节码 `de/robv` = 0。
 - 完整构建（[build.log.txt](build.log.txt)）：8 阶段 PASS，APK 1501KB（+4KB 为通配重载与
-  登记字段增量），证书 `7c20f829…` 与基线一致。
+  登记字段增量），证书 `<证书指纹已省略>` 与基线一致。
 - DEX legacy 引用计数复查：`de/robv`=9 / `XposedBridge`=1 / `XposedHelpers`=1 /
   `XC_MethodHook`=3，与迁移前基线及首轮构建完全一致（业务侧仍零变化）；
   `io/github/libxposed`=5 不变。

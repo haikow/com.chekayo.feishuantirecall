@@ -10,7 +10,7 @@
 ### 1. Vendored API 依赖
 
 - 新增 `third_party/libxposed/api-102.0.0.aar`（`io.github.libxposed:api:102.0.0`，Maven Central 原件）。
-- 实测 SHA-256 = `423484a6e1807e7a423c4b88fcd8176d104318259d91791877fed88fe91479d0`，与 02 文档记录一致。
+- 实测 SHA-256 = `<校验值已省略>`，与 02 文档记录一致。
 - 新增 `third_party/libxposed/README.md` 记录依赖摘要（artifact/type/sha256/source + 替换规则）。
 
 ### 2. 构建脚本（build.ps1 / build.sh 同步修改）
@@ -52,7 +52,7 @@
 ## 验证结果（Windows 本机构建）
 
 - `./build.ps1` 8 阶段全过（NDK 29 → javac 21 → d8 → aapt2 → zipalign → apksigner），完整日志见 [build.log.txt](build.log.txt)（中文 GBK 乱码为已知无害现象）。
-- 产物 `feishu-antirecall.apk`：1493KB，SHA-256 = `1f56db92722e07a7747ace5d2334305228f4cdaf4dc290eb44f57cec19275ca9`（ZIP 时间戳导致每次构建不同，正常）；签名证书与阶段 0 基线一致（本地 debug 证书，见 records/phase-0/baseline.md，不入上游）。
+- 产物 `feishu-antirecall.apk`：1493KB，SHA-256 = `<校验值已省略>`（ZIP 时间戳导致每次构建不同，正常）；签名证书与阶段 0 基线一致（本地 debug 证书，见 records/phase-0/baseline.md，不入上游）。
 - 阶段出口检查（jar tf）：
   - 存在：`META-INF/xposed/java_init.list`、`META-INF/xposed/module.prop`、`META-INF/xposed/scope.list` ✅
   - 不存在：`assets/xposed_init` ✅
