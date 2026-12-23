@@ -1424,25 +1424,50 @@ final class DataViews {
     // ── 全员档案分类与列表 ──────────────────────────────────────────
     static final String KIND_EMPLOYEE = "employee";
     static final String KIND_RESIGNED = "resigned";
+    static final String KIND_EXTERNAL = "external";
+    static final String KIND_BOT = "bot";
+    static final int CHATTER_TYPE_UNKNOWN = 0;
+    static final int CHATTER_TYPE_USER = 1;
+    static final int CHATTER_TYPE_BOT = 2;
 
     static String classifyProfile(JSONObject pr) {
-        return pr != null && pr.optBoolean("is_resigned", false) ? KIND_RESIGNED : KIND_EMPLOYEE;
+        if (pr == null) return KIND_EMPLOYEE;
+        int chatterType = pr.optInt("chatter_type", CHATTER_TYPE_UNKNOWN);
+        if (chatterType == CHATTER_TYPE_BOT) return KIND_BOT;
+        if (pr.optBoolean("is_resigned", false)) return KIND_RESIGNED;
+        if (!pr.optBoolean("is_home", false)) return KIND_EXTERNAL;
+        if (chatterType == CHATTER_TYPE_USER) return KIND_EMPLOYEE;
+        if (!isEmpty(pr.optString("department", ""))
+                || !isEmpty(pr.optString("email", ""))
+                || !isEmpty(pr.optString("employee_id", ""))
+                || !isEmpty(pr.optString("position", ""))
+                || !isEmpty(pr.optString("leader", ""))
+                || !isEmpty(pr.optString("phone", ""))) return KIND_EMPLOYEE;
+        return KIND_BOT;
     }
 
     static boolean isEmpty(String s) { return s == null || s.length() == 0; }
 
     static String kindLabel(String kind) {
         if (KIND_RESIGNED.equals(kind)) return "已离职";
+        if (KIND_EXTERNAL.equals(kind)) return "外部";
+        if (KIND_BOT.equals(kind)) return "机器人";
         return "同事";
     }
 
     static String kindIcon(String kind) {
         if (KIND_RESIGNED.equals(kind)) return "🚪";
+        if (KIND_EXTERNAL.equals(kind)) return "🌐";
+        if (KIND_BOT.equals(kind)) return "🤖";
         return "🏢";
     }
 
     static int kindRank(String kind) {
-        return KIND_RESIGNED.equals(kind) ? 1 : 0;
+        if (KIND_EMPLOYEE.equals(kind)) return 0;
+        if (KIND_RESIGNED.equals(kind)) return 1;
+        if (KIND_EXTERNAL.equals(kind)) return 2;
+        if (KIND_BOT.equals(kind)) return 3;
+        return 4;
     }
 
     /** 全员档案人数（默认统计全量多账号去重后的合法 UID 条目）。 */
