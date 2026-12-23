@@ -287,16 +287,23 @@ final class MessageTimeDisplay {
             RecallHooks.hook(dispatch, "message.time.blueprint", new HookBridge.Callback() {
                 @Override protected void before(HookBridge.CallFrame p) {
                     try { TextView view = access.view(p.thisObject, p.args[1], false);
-                        if (view != null) { State state = VIEWS.remove(view); if (state != null) restore(view, state); BLUEPRINT_FORCED.remove(view); }
+                        if (view != null) {
+                            State state = VIEWS.remove(view);
+                            if (state != null) restore(view, state);
+                            BlueprintOwner previous = BLUEPRINT_FORCED.remove(view);
+                            if (previous != null) previous.remove();
+                        }
                     } catch (Throwable ignored) { }
                 }
                 @Override protected void after(HookBridge.CallFrame p) {
                     if (!Config.messageTimeAlways && !Config.messageTimeFormatting) return;
                     try {
-                        boolean exists = access.view(p.thisObject, p.args[1], false) != null;
-                        TextView view = access.view(p.thisObject, p.args[1], Config.messageTimeAlways);
+                        long seconds = timestamp(p.args[2]);
+                        if (seconds <= 0) return;
+                        TextView view = access.view(p.thisObject, p.args[1], false);
+                        boolean exists = view != null;
+                        if (!exists && Config.messageTimeAlways) view = access.view(p.thisObject, p.args[1], true);
                         if (view == null) return;
-                        long seconds = timestamp(p.args[2]); if (seconds <= 0) return;
                         State state = new State(seconds, view); VIEWS.put(view, state); apply(view, state);
                         if (!exists && Config.messageTimeAlways) BLUEPRINT_FORCED.put(view, new BlueprintOwner(access, p.thisObject, p.args[1]));
                         installStatus = "已命中 Blueprint 消息时间";

@@ -81,12 +81,13 @@ public final class HistoricalArchiveScanner {
         public final int totalProfileCount;
         public final int currentProfileCount;
         public final List<ScopeOption> options;
+        final Map<String, JSONObject> departmentsByTenant;
 
         ScopedData(String scopeId, String title, String shortLabel, String revision,
                    JSONObject profiles, JSONObject resigned, int rosterCount,
                    int totalResignedCount, int currentResignedCount,
                    int totalProfileCount, int currentProfileCount,
-                   List<ScopeOption> options) {
+                   List<ScopeOption> options, Map<String, JSONObject> departmentsByTenant) {
             this.scopeId = scopeId;
             this.title = title;
             this.shortLabel = shortLabel;
@@ -99,6 +100,7 @@ public final class HistoricalArchiveScanner {
             this.totalProfileCount = totalProfileCount;
             this.currentProfileCount = currentProfileCount;
             this.options = options;
+            this.departmentsByTenant = departmentsByTenant;
         }
     }
 
@@ -119,6 +121,8 @@ public final class HistoricalArchiveScanner {
         final File dir;
         JSONObject profiles;
         JSONObject resigned;
+        JSONObject departments;
+        long organizationCapturedAt;
         int rosterCount = -1;
 
         V2Bucket(String source, String account, String tenant, File dir) {
@@ -172,6 +176,7 @@ public final class HistoricalArchiveScanner {
     }
 
     private static volatile CachedSnapshot sCache;
+    private static String compactedFingerprint;
 
     private HistoricalArchiveScanner() { }
 
@@ -235,6 +240,7 @@ public final class HistoricalArchiveScanner {
 
     public static ScopedData load(Context ctx, String requestedScopeId) throws Exception {
         File filesDir = resolveFilesDir(ctx);
+        compactStoredArchives(filesDir);
         ArchiveScope currentScope = ArchiveRuntime.current(ctx != null ? ctx : Config.appContextForSync());
         return load(filesDir, currentScope, requestedScopeId);
     }
@@ -251,6 +257,7 @@ public final class HistoricalArchiveScanner {
         JSONObject profiles;
         JSONObject resigned;
         int rosterCount = -1;
+        V2Bucket selectedBucket = null;
 
         if (SCOPE_ALL.equals(scopeId)) {
             profiles = snap.allProfiles;
@@ -259,10 +266,12 @@ public final class HistoricalArchiveScanner {
             profiles = snap.currentProfiles;
             resigned = snap.currentResigned;
             rosterCount = snap.currentRosterCount;
+            if (currentScope != null) selectedBucket = snap.v2Buckets.get(currentScope.key());
         } else if (scopeId.startsWith(PREFIX_V2)) {
             String v2Key = scopeId.substring(PREFIX_V2.length());
             V2Bucket bucket = snap.v2Buckets.get(v2Key);
             if (bucket != null) {
+                selectedBucket = bucket;
                 profiles = bucket.profiles;
                 resigned = bucket.resigned;
                 rosterCount = bucket.rosterCount;
@@ -294,8 +303,26 @@ public final class HistoricalArchiveScanner {
                 currentScope == null ? -1 : snap.currentResigned.length(),
                 countValidProfiles(snap.allProfiles),
                 currentScope == null ? -1 : countValidProfiles(snap.currentProfiles),
-                snap.options
+                snap.options,
+                departmentsByTenant(snap.v2Buckets.values(), selectedBucket)
         );
+    }
+
+    private static Map<String, JSONObject> departmentsByTenant(Iterable<V2Bucket> buckets, V2Bucket selected) {
+        Map<String, V2Bucket> newest = new LinkedHashMap<String, V2Bucket>();
+        for (V2Bucket bucket : buckets) {
+            if (bucket.departments == null || bucket.departments.length() == 0) continue;
+            V2Bucket previous = newest.get(bucket.tenant);
+            if (previous == null || bucket.organizationCapturedAt > previous.organizationCapturedAt) {
+                newest.put(bucket.tenant, bucket);
+            }
+        }
+        if (selected != null && selected.departments != null && selected.departments.length() > 0) {
+            newest.put(selected.tenant, selected);
+        }
+        Map<String, JSONObject> result = new LinkedHashMap<String, JSONObject>();
+        for (V2Bucket bucket : newest.values()) result.put(bucket.tenant, bucket.departments);
+        return result;
     }
 
     private static CachedSnapshot getOrBuildSnapshot(File filesDir, ArchiveScope currentScope) throws Exception {
@@ -317,8 +344,7 @@ public final class HistoricalArchiveScanner {
         // 1) 模块侧接收到的宿主历史快照（最先合入，若同目录存在更新的本地文件可继续覆盖补齐）
         if (includeHostSnapshots && filesDir != null) {
             for (File snapDir : listHostSnapshotDirs(filesDir)) {
-                mergeProfilesFile(new File(snapDir, SNAPSHOT_PROFILES), allProfiles);
-                mergeResignedFile(new File(snapDir, SNAPSHOT_RESIGNED), rawResigned);
+                mergeArchiveDirectory(snapDir, "", allProfiles, rawResigned, SNAPSHOT_PROFILES, SNAPSHOT_RESIGNED);
             }
         }
 
@@ -366,12 +392,14 @@ public final class HistoricalArchiveScanner {
         // 剥离内部合并辅助标记
         stripInternalFlags(allProfiles);
 
-        // 5) 组合全量离职名单与全量成员档案：排除机器人（chatter_type==2），互相补齐资料明细与企业名称
+        // 5) 互相补齐离职名单与成员档案的资料明细及企业名称
         JSONObject allResigned = combineAndEnrichAll(rawResigned, allProfiles, now);
+        hideUnconfirmedProfiles(allProfiles, allResigned);
         Map<String, String> tenantCompanies = inferTenantCompanies(allProfiles);
         backfillCompany(allProfiles, tenantCompanies);
         backfillCompany(allResigned, tenantCompanies);
         for (V2Bucket b : v2Buckets.values()) {
+            hideUnconfirmedProfiles(b.profiles, b.resigned);
             backfillCompany(b.profiles, tenantCompanies);
             backfillCompany(b.resigned, tenantCompanies);
         }
@@ -389,6 +417,7 @@ public final class HistoricalArchiveScanner {
                 File curDir = currentScope.directory(filesDir);
                 V2Bucket temp = new V2Bucket(currentScope.source, currentScope.account, currentScope.tenant, curDir);
                 loadSingleV2Bucket(temp, now);
+                hideUnconfirmedProfiles(temp.profiles, temp.resigned);
                 backfillCompany(temp.profiles, tenantCompanies);
                 backfillCompany(temp.resigned, tenantCompanies);
                 currentProfiles = temp.profiles;
@@ -414,51 +443,191 @@ public final class HistoricalArchiveScanner {
     }
 
     private static void loadSingleV2Bucket(V2Bucket b, long now) {
-        File pf = new File(b.dir, "profiles.json");
-        File rf = new File(b.dir, "resigned_all.json");
         File tf = new File(b.dir, "organization_tree.json");
-        JSONObject p = readJsonObjectSafe(pf);
+        JSONObject p = readJsonObjectSafe(new File(b.dir, "profiles.json"));
+        JSONObject rRaw = readJsonObjectSafe(new File(b.dir, "resigned_all.json"));
+        Set<String> excluded = excludedArchiveKeys(b.tenant, p);
+        pruneArchive(p, b.tenant, excluded);
+        pruneArchive(rRaw, b.tenant, excluded);
         ProfileBulk.pruneCorruptedEntries(p);
-        JSONObject rRaw = readJsonObjectSafe(rf);
+        normalizeProfileKeys(p);
         JSONObject rCombined;
         try {
             rCombined = ResignedArchive.combine(rRaw, p, now);
         } catch (Throwable ignored) {
             rCombined = rRaw;
         }
-        removeBotsFromResigned(rCombined, p);
+        pruneResigned(rCombined, p);
         b.profiles = p;
         b.resigned = rCombined;
         if (tf.isFile()) {
             JSONObject tree = readJsonObjectSafe(tf);
             b.rosterCount = tree.optInt("member_count", -1);
+            b.departments = tree.optJSONObject("departments");
+            b.organizationCapturedAt = tree.optLong("captured_at", 0);
         }
     }
 
     private static void scanLegacyTrackerDir(File dir, JSONObject allProfiles, JSONObject rawResigned) {
-        if (dir == null || !dir.isDirectory()) return;
-        mergeProfilesFile(new File(dir, "profiles.json"), allProfiles);
-        mergeResignedFile(new File(dir, "resigned_all.json"), rawResigned);
-        mergeResignedFile(new File(dir, "resigned_latest.json"), rawResigned);
+        mergeArchiveDirectory(dir, "", allProfiles, rawResigned,
+                "profiles.json", "resigned_all.json", "resigned_latest.json");
     }
 
-    private static void mergeProfilesFile(File file, JSONObject target) {
-        if (file == null || !file.isFile() || file.length() == 0) return;
-        String text = readFileTextSafe(file);
-        if (text.isEmpty()) return;
+    private static void hideUnconfirmedProfiles(JSONObject profiles, JSONObject resigned) {
+        for (String key : sortedKeys(profiles)) {
+            if (!resigned.has(key) && !ProfileBulk.hasColleagueEvidence(profiles.optJSONObject(key))) {
+                profiles.remove(key);
+            }
+        }
+    }
+
+    private static void mergeArchiveDirectory(File dir, String tenant, JSONObject profiles,
+                                              JSONObject resigned, String... names) {
+        Object[] archives = readArchiveDirectory(dir, names);
+        Set<String> excluded = excludedArchiveKeys(tenant, archives[0]);
+        for (int i = 0; i < archives.length; i++) {
+            Object archive = archives[i];
+            if (archive == null) continue;
+            pruneArchive(archive, tenant, excluded);
+            if (archive instanceof JSONObject) {
+                if (i == 0) mergeProfilesObject((JSONObject) archive, profiles);
+                else mergeResignedObject((JSONObject) archive, resigned);
+                continue;
+            }
+            JSONArray rows = (JSONArray) archive;
+            for (int j = 0; j < rows.length(); j++) {
+                JSONObject row = rows.optJSONObject(j);
+                String key = archiveRowKey("", row);
+                if (i == 0 && !key.isEmpty()) mergeSingleProfile(profiles, key, row);
+                else if (i != 0 && ProfileBulk.isValidNumericUid(key)) mergeSingleResigned(resigned, key, row);
+            }
+        }
+    }
+
+    /** 在读取界面或宿主启动时回收旧档案空间，聚合读取本身仍可单独执行。 */
+    static void compactStoredArchives(File filesDir) {
+        if (filesDir == null) return;
+        synchronized (Config.PROFILES_LOCK) {
+            synchronized (ArchiveScopeStore.class) {
+                String fingerprint = collectFingerprint(filesDir, true);
+                if (fingerprint.equals(compactedFingerprint)) return;
+                boolean complete = compactArchiveDirectory(new File(filesDir, "resign_tracker"), "",
+                        "profiles.json", "resigned_all.json", "resigned_latest.json");
+                for (File account : listLegacyAccountDirs(filesDir)) {
+                    complete &= compactArchiveDirectory(new File(account, "resign_tracker"), "",
+                            "profiles.json", "resigned_all.json", "resigned_latest.json");
+                }
+                for (V2Bucket bucket : listV2Buckets(filesDir)) {
+                    complete &= compactArchiveDirectory(bucket.dir, bucket.tenant, "profiles.json", "resigned_all.json");
+                }
+                for (File snapshot : listHostSnapshotDirs(filesDir)) {
+                    complete &= compactArchiveDirectory(snapshot, "", SNAPSHOT_PROFILES, SNAPSHOT_RESIGNED);
+                }
+                if (complete) compactedFingerprint = collectFingerprint(filesDir, true);
+            }
+        }
+    }
+
+    private static boolean compactArchiveDirectory(File dir, String tenant, String... names) {
+        Object[] archives = readArchiveDirectory(dir, names);
+        Set<String> excluded = excludedArchiveKeys(tenant, archives[0]);
         try {
-            if (text.startsWith("{")) {
-                mergeProfilesObject(new JSONObject(text), target);
-            } else if (text.startsWith("[")) {
-                JSONArray arr = new JSONArray(text);
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject row = arr.optJSONObject(i);
-                    if (row == null) continue;
-                    String uid = canonicalProfileKey(row.optString("id", row.optString("chatter_id", "")));
-                    if (!uid.isEmpty()) mergeSingleProfile(target, uid, row);
+            // 先清理离职记录，再移除档案中的分类依据。中途失败时重试仍可识别同一成员。
+            for (int i = archives.length - 1; i >= 0; i--) {
+                File file = new File(dir, names[i]);
+                if (archives[i] == null && file.isFile() && file.length() > 0) return false;
+            }
+            for (int i = archives.length - 1; i >= 0; i--) {
+                Object archive = archives[i];
+                if (archive != null && pruneArchive(archive, tenant, excluded)) {
+                    ArchiveScopeStore.write(new File(dir, names[i]), archive.toString());
                 }
             }
-        } catch (Throwable ignored) { }
+            return true;
+        } catch (Exception error) {
+            Diag.once("历史档案清理写入失败，将在下次读取时重试");
+            return false;
+        }
+    }
+
+    private static Object[] readArchiveDirectory(File dir, String[] names) {
+        Object[] archives = new Object[names.length];
+        for (int i = 0; i < names.length; i++) {
+            String text = readFileTextSafe(new File(dir, names[i]));
+            try {
+                if (text.startsWith("{")) archives[i] = new JSONObject(text);
+                else if (text.startsWith("[")) archives[i] = new JSONArray(text);
+            } catch (org.json.JSONException ignored) { }
+        }
+        return archives;
+    }
+
+    private static Set<String> excludedArchiveKeys(String tenant, Object profiles) {
+        Set<String> excluded = new LinkedHashSet<String>();
+        if (profiles instanceof JSONObject) {
+            JSONObject rows = (JSONObject) profiles;
+            Iterator<String> keys = rows.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                JSONObject row = rows.optJSONObject(key);
+                if (ProfileBulk.isExcludedFromArchive(row, tenant)) excluded.add(archiveRowKey(key, row));
+            }
+        } else if (profiles instanceof JSONArray) {
+            JSONArray rows = (JSONArray) profiles;
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject row = rows.optJSONObject(i);
+                if (ProfileBulk.isExcludedFromArchive(row, tenant)) excluded.add(archiveRowKey("", row));
+            }
+        }
+        excluded.remove("");
+        return excluded;
+    }
+
+    private static boolean pruneArchive(Object archive, String tenant, Set<String> excluded) {
+        if (archive instanceof JSONObject) {
+            JSONObject rows = (JSONObject) archive;
+            List<String> remove = new ArrayList<String>();
+            Iterator<String> keys = rows.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                JSONObject row = rows.optJSONObject(key);
+                if (ProfileBulk.isExcludedFromArchive(row, tenant)
+                        || (!excluded.isEmpty() && excluded.contains(archiveRowKey(key, row)))) {
+                    remove.add(key);
+                }
+            }
+            for (String key : remove) rows.remove(key);
+            return !remove.isEmpty();
+        }
+        JSONArray rows = (JSONArray) archive;
+        int originalLength = rows.length();
+        for (int i = originalLength - 1; i >= 0; i--) {
+            JSONObject row = rows.optJSONObject(i);
+            if (ProfileBulk.isExcludedFromArchive(row, tenant)
+                    || (!excluded.isEmpty() && excluded.contains(archiveRowKey("", row)))) rows.remove(i);
+        }
+        return originalLength != rows.length();
+    }
+
+    private static String archiveRowKey(String rawKey, JSONObject row) {
+        String key = canonicalProfileKey(rawKey);
+        if (row == null || ProfileBulk.isValidNumericUid(key)) return key;
+        String uid = canonicalProfileKey(row.optString("id", row.optString("chatter_id", "")));
+        return ProfileBulk.isValidNumericUid(uid) || key.isEmpty() ? uid : key;
+    }
+
+    private static void normalizeProfileKeys(JSONObject profiles) {
+        for (String rawKey : sortedKeys(profiles)) {
+            JSONObject row = profiles.optJSONObject(rawKey);
+            String key = archiveRowKey(rawKey, row);
+            if (row == null || key.isEmpty() || key.equals(rawKey)) continue;
+            try {
+                if (profiles.has(key)) mergeSingleProfile(profiles, key, row);
+                else profiles.put(key, row);
+                profiles.remove(rawKey);
+            } catch (org.json.JSONException ignored) { }
+        }
+        stripInternalFlags(profiles);
     }
 
     private static void mergeProfilesObject(JSONObject source, JSONObject target) {
@@ -468,10 +637,7 @@ public final class HistoricalArchiveScanner {
             String rawKey = it.next();
             JSONObject row = source.optJSONObject(rawKey);
             if (row == null) continue;
-            String key = canonicalProfileKey(rawKey);
-            if (key.isEmpty()) {
-                key = canonicalProfileKey(row.optString("id", row.optString("chatter_id", "")));
-            }
+            String key = archiveRowKey(rawKey, row);
             if (key.isEmpty()) continue;
             mergeSingleProfile(target, key, row);
         }
@@ -531,7 +697,7 @@ public final class HistoricalArchiveScanner {
                 rec.put(arrKey, new JSONArray(arr.toString()));
             }
         }
-        int ct = incoming.optInt("chatter_type", 0);
+        int ct = ProfileBulk.parseChatterType(incoming.optString("chatter_type", ""));
         if (ct > 0 && (rec.optInt("chatter_type", 0) <= 0 || preferIncoming)) {
             rec.put("chatter_type", ct);
         }
@@ -582,25 +748,6 @@ public final class HistoricalArchiveScanner {
                 rec.put("first_seen", firstSeen);
             }
         }
-    }
-
-    private static void mergeResignedFile(File file, JSONObject target) {
-        if (file == null || !file.isFile() || file.length() == 0) return;
-        String text = readFileTextSafe(file);
-        if (text.isEmpty()) return;
-        try {
-            if (text.startsWith("{")) {
-                mergeResignedObject(new JSONObject(text), target);
-            } else if (text.startsWith("[")) {
-                JSONArray arr = new JSONArray(text);
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject row = arr.optJSONObject(i);
-                    if (row == null) continue;
-                    String uid = canonicalNumericUid(row.optString("id", row.optString("chatter_id", "")));
-                    if (!uid.isEmpty()) mergeSingleResigned(target, uid, row);
-                }
-            }
-        } catch (Throwable ignored) { }
     }
 
     private static void mergeResignedObject(JSONObject source, JSONObject target) {
@@ -667,7 +814,7 @@ public final class HistoricalArchiveScanner {
 
     private static JSONObject combineAndEnrichAll(JSONObject rawResigned, JSONObject allProfiles, long now) throws Exception {
         JSONObject combined = ResignedArchive.combine(rawResigned, allProfiles, now);
-        removeBotsFromResigned(combined, allProfiles);
+        pruneResigned(combined, allProfiles);
 
         List<String> rIds = sortedKeys(combined);
         for (int i = 0; i < rIds.size(); i++) {
@@ -728,7 +875,7 @@ public final class HistoricalArchiveScanner {
         return combined;
     }
 
-    private static void removeBotsFromResigned(JSONObject resigned, JSONObject profiles) {
+    private static void pruneResigned(JSONObject resigned, JSONObject profiles) {
         if (resigned == null) return;
         List<String> removeIds = new ArrayList<String>();
         Iterator<String> it = resigned.keys();
@@ -740,8 +887,7 @@ public final class HistoricalArchiveScanner {
             }
             JSONObject r = resigned.optJSONObject(uid);
             JSONObject pr = profiles != null ? profiles.optJSONObject(uid) : null;
-            if ((r != null && r.optInt("chatter_type", 0) == DataViews.CHATTER_TYPE_BOT)
-                    || (pr != null && pr.optInt("chatter_type", 0) == DataViews.CHATTER_TYPE_BOT)) {
+            if (ProfileBulk.isExcludedFromArchive(r, "") || ProfileBulk.isExcludedFromArchive(pr, "")) {
                 removeIds.add(uid);
             }
         }
@@ -931,14 +1077,14 @@ public final class HistoricalArchiveScanner {
             options.add(new ScopeOption(PREFIX_TENANT + t, title, shortLabel, rc, pc));
         }
 
-        // 其余外部企业联系人或未归属企业的早期记录归入兜底桶，确保所有分类并集 = 全部账号
+        // 早期记录可能缺少可单独展示的企业归属
         int otherRes = countOtherTenants(allResigned, dedicatedTenantsOut, false);
         int otherProf = countOtherTenants(allProfiles, dedicatedTenantsOut, true);
         if (otherRes > 0 || otherProf > 0) {
             options.add(new ScopeOption(
                     SCOPE_OTHER_TENANTS,
-                    "其他外部企业 / 未归属历史记录",
-                    "其他外部/历史记录",
+                    "其他历史记录",
+                    "其他历史",
                     otherRes,
                     otherProf));
         }

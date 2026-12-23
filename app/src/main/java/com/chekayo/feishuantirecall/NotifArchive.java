@@ -31,7 +31,7 @@ import java.util.Locale;
 public class NotifArchive {
     static volatile File FILE;
     static final int CAP = 256 * 1024;   // 256KB 上限
-    static final SimpleDateFormat TS = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US);
+    static final SimpleDateFormat TS = new SimpleDateFormat(MessageTimeFormat.DEFAULT, Locale.US);
 
     // 近期消息缓冲(内存, 不落盘)
     static final int BUF = 80;

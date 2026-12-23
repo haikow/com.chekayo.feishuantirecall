@@ -28,6 +28,9 @@ public final class ArchiveRuntime {
             public Thread newThread(Runnable run) { Thread thread = new Thread(run, "archive-scope-watch"); thread.setDaemon(true); return thread; }
         });
         workerExecutor = worker;
+        worker.execute(new Runnable() {
+            public void run() { HistoricalArchiveScanner.compactStoredArchives(context.getFilesDir()); }
+        });
         worker.scheduleWithFixedDelay(new Runnable() {
             public void run() { try { tick(); } catch (Throwable ignored) { Diag.once("档案范围同步暂不可用，将自动重试"); } }
         }, 0, 2, TimeUnit.SECONDS);

@@ -9,6 +9,10 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.TextView;
 
+import com.chekayo.larkresign.OrganizationApiCompat;
+import com.chekayo.larkresign.OrganizationApiCompat.RequestBuilder;
+import com.chekayo.larkresign.OrganizationApiCompat.SdkBinding;
+
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -17,7 +21,6 @@ import java.io.FileInputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -42,25 +45,25 @@ import java.util.concurrent.ThreadFactory;
  *    resigned_all.json 与跨进程历史快照，使「离职名单」即时更新且绝不向当前登录范围混入跨企业脏数据。
  */
 public final class ProfileCardSyncHelper {
-    public static final String[] PROFILE_ACTIVITIES = {
-            "com.ss.android.lark.profile.func.v3.userprofile.UserProfileActivityV4",
-            "com.ss.android.lark.profile.func.v3.userprofile.UserProfileActivityV3"
-    };
     public static final String GET_USER_PROFILE_RESPONSE =
             "com.bytedance.lark.pb.contact.v2.GetUserProfileResponse";
 
-    private static final String COMMAND_CLASS = "com.bytedance.lark.pb.basic.v1.Command";
     private static final String STRATEGY_CLASS = "com.bytedance.lark.pb.basic.v1.SyncDataStrategy";
     private static final String CHATTERS_REQUEST = "com.bytedance.lark.pb.contact.v1.MGetChattersRequest";
     private static final String CHATTERS_RESPONSE = "com.bytedance.lark.pb.contact.v1.MGetChattersResponse";
-    private static final String CALLBACK_CLASS = "com.larksuite.framework.callback.IGetDataCallback";
-    private static final String SENDER_CLASS = "com.ss.android.lark.sdk.SdkSender";
-    private static final String PARSER_CLASS = "com.ss.android.lark.sdk.SdkSender$IParser";
 
     private static final long OPEN_WINDOW_MS = 45_000L;
     private static final long OPEN_PROFILE_TOKEN_TTL_MS = 15_000L;
-    private static final ConcurrentHashMap<String, Long> RECENT_OPENED_UIDS =
-            new ConcurrentHashMap<String, Long>();
+    private static final ConcurrentHashMap<String, ObservedProfile> RECENT_OPENED_UIDS =
+            new ConcurrentHashMap<>();
+    private static final class ObservedProfile {
+        final ArchiveScope scope;
+        final long expiresAt;
+        ObservedProfile(ArchiveScope scope, long expiresAt) {
+            this.scope = scope;
+            this.expiresAt = expiresAt;
+        }
+    }
     private static final ConcurrentHashMap<String, PendingProfileOpen> PENDING_PROFILE_OPENS =
             new ConcurrentHashMap<String, PendingProfileOpen>();
 
@@ -141,10 +144,10 @@ public final class ProfileCardSyncHelper {
     /** Activity.onCreate 时提取目标 uid 并发起一次服务端 MGET_CHATTERS 状态核验。 */
     public static void onProfileActivityCreated(final Activity act, final ClassLoader hostLoader,
                                                 final ArchiveScope pageOwner) {
-        if (act == null || !Config.resign) return;
+        if (act == null || !Config.resign || !ArchiveRuntime.isCurrent(pageOwner)) return;
         final String uid = extractUidFromIntent(act.getIntent());
         if (!ProfileBulk.isValidNumericUid(uid)) return;
-        markRecentlyOpened(uid);
+        markRecentlyOpened(uid, pageOwner);
         final Context appCtx = act.getApplicationContext();
         if (appCtx == null || hostLoader == null) return;
         IO_EXEC.execute(new Runnable() {
@@ -154,26 +157,14 @@ public final class ProfileCardSyncHelper {
         });
     }
 
-    public static void markRecentlyOpened(String uid) {
-        if (!ProfileBulk.isValidNumericUid(uid)) return;
-        long now = System.currentTimeMillis();
-        RECENT_OPENED_UIDS.put(uid, Long.valueOf(now + OPEN_WINDOW_MS));
+    private static void markRecentlyOpened(String uid, ArchiveScope scope) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        RECENT_OPENED_UIDS.put(uid, new ObservedProfile(scope, now + OPEN_WINDOW_MS));
         if (RECENT_OPENED_UIDS.size() > 64) {
-            for (Map.Entry<String, Long> e : RECENT_OPENED_UIDS.entrySet()) {
-                if (e.getValue().longValue() < now) RECENT_OPENED_UIDS.remove(e.getKey());
+            for (Map.Entry<String, ObservedProfile> entry : RECENT_OPENED_UIDS.entrySet()) {
+                if (entry.getValue().expiresAt < now) RECENT_OPENED_UIDS.remove(entry.getKey(), entry.getValue());
             }
         }
-    }
-
-    public static boolean isRecentlyOpened(String uid) {
-        if (!ProfileBulk.isValidNumericUid(uid)) return false;
-        Long exp = RECENT_OPENED_UIDS.get(uid);
-        if (exp == null) return false;
-        if (exp.longValue() < System.currentTimeMillis()) {
-            RECENT_OPENED_UIDS.remove(uid);
-            return false;
-        }
-        return true;
     }
 
     /** 拦截 GetUserProfileResponse 构造完成事件：仅对近期打开过资料卡的成员归档最新在职/离职态与资料明细。 */
@@ -183,16 +174,19 @@ public final class ProfileCardSyncHelper {
             Object info = getFieldValue(response, "user_info");
             if (info == null) return;
             final String uid = asTrimmedString(getFieldValue(info, "user_id"));
-            if (!isRecentlyOpened(uid)) return;
+            final ObservedProfile opened = RECENT_OPENED_UIDS.get(uid);
+            if (opened == null || opened.expiresAt < android.os.SystemClock.elapsedRealtime()
+                    || !ArchiveRuntime.isCurrent(opened.scope)) return;
             final JSONObject parsed = parseUserProfileResponseObject(uid, response);
             if (parsed == null) return;
             final Context appCtx = Config.appContextForSync();
             if (appCtx == null || appCtx.getFilesDir() == null) return;
-            final ArchiveScope curScope = ArchiveRuntime.current(appCtx);
             IO_EXEC.execute(new Runnable() {
                 @Override public void run() {
-                    persistCapturedRecord(appCtx.getFilesDir(), curScope, uid, uid,
-                            parsed.optString("name", ""), parsed, true);
+                    if (ArchiveRuntime.isCurrent(opened.scope)) {
+                        persistCapturedRecord(appCtx.getFilesDir(), opened.scope, uid, uid,
+                                parsed.optString("name", ""), parsed, true);
+                    }
                 }
             });
         } catch (Throwable ignored) { }
@@ -393,7 +387,7 @@ public final class ProfileCardSyncHelper {
             if (!ProfileBulk.isValidNumericUid(uid)) return null;
             if (!isEmpty(expectedUid) && !expectedUid.equals(uid)) return null;
             int chatterType = ProfileBulk.parseChatterType(asTrimmedString(getFieldValue(chatter, "type")));
-            if (chatterType == DataViews.CHATTER_TYPE_BOT) return null;
+            if (chatterType == 2) return null;
 
             JSONObject row = new JSONObject();
             row.put("id", uid);
@@ -431,13 +425,13 @@ public final class ProfileCardSyncHelper {
     /**
      * 将单人资料/离职状态按企业归属安全写盘并同步更新 resigned_all.json：
      * - 本企业同事：更新当前 ArchiveScope 的 profiles.json + resigned_all.json；
-     * - 过往企业 / 外部企业同事：原地更新已存有该成员的历史/其它分桶（保留原部门/职务等明细），
-     *   若尚未落盘则写入 accounts/<account>/resign_tracker/（带显式外企业 tenant_id），绝不污染当前登录企业目录。
+     * - 过往企业同事：只更新已存在的同事档案，保留原部门和职务明细。
      */
     public static boolean persistCapturedRecord(File filesDir, ArchiveScope activeScope,
                                                 String keyId, String uid, String name,
                                                 JSONObject incoming, boolean serverVerified) {
-        if (filesDir == null || incoming == null || !ProfileBulk.isValidStoredKey(keyId)) return false;
+        if (filesDir == null || incoming == null || !ProfileBulk.isValidStoredKey(keyId)
+                || ProfileBulk.isExcludedFromArchive(incoming, "")) return false;
         boolean anyUpdated = false;
         long now = System.currentTimeMillis();
 
@@ -453,8 +447,7 @@ public final class ProfileCardSyncHelper {
                     incomingTenant = findKnownTenantInFiles(existingBucketsWithMember, canonicalUid);
                 }
 
-                boolean belongsToActiveTenant = activeScope != null
-                        && (incomingTenant.isEmpty() || incomingTenant.equals(activeScope.tenant));
+                boolean belongsToActiveTenant = activeScope != null && incomingTenant.equals(activeScope.tenant);
 
                 Set<String> updatedPaths = new HashSet<String>();
 
@@ -485,19 +478,6 @@ public final class ProfileCardSyncHelper {
                     updatedPaths.add(pf.getAbsolutePath());
                 }
 
-                // 3) 外企业/无活跃范围的新捕获成员且磁盘任何分桶均未收录：存入账号级历史桶（带显式 tenant_id，不污染当前企业）
-                if (!belongsToActiveTenant && existingBucketsWithMember.isEmpty()) {
-                    String bucketAcc = activeScope != null ? activeScope.account
-                            : (AccountPaths.currentUid == null || AccountPaths.currentUid.isEmpty()
-                                    ? AccountPaths.FALLBACK_UID : AccountPaths.currentUid);
-                    File extProfilesFile = new File(filesDir,
-                            "accounts/" + AccountPaths.safeUid(bucketAcc) + "/resign_tracker/profiles.json");
-                    Boolean isHomeHint = incomingTenant.isEmpty() ? null : Boolean.FALSE;
-                    if (mergeIntoProfilesFile(extProfilesFile, lookupKey, canonicalUid, name,
-                            incomingTenant, isHomeHint, incoming, now, false)) {
-                        anyUpdated = true;
-                    }
-                }
             } catch (Throwable ignored) {
                 return false;
             }
@@ -525,6 +505,11 @@ public final class ProfileCardSyncHelper {
         JSONObject before = observeEvents ? new JSONObject(all.toString()) : null;
 
         JSONObject rec = all.optJSONObject(lookupKey);
+        if (rec != null) {
+            String archivedTenant = normalizeTenant(rec.optString("tenant_id", ""));
+            if (!archivedTenant.isEmpty() && !resolvedTenant.isEmpty() && !archivedTenant.equals(resolvedTenant)) return false;
+            if (!Boolean.TRUE.equals(isHomeHint) && ProfileBulk.isExcludedFromArchive(rec, "")) return false;
+        }
         if (rec == null) rec = new JSONObject();
         String beforeRec = rec.toString();
 
@@ -538,7 +523,7 @@ public final class ProfileCardSyncHelper {
         if (!resolvedTenant.isEmpty() && normalizeTenant(rec.optString("tenant_id", "")).isEmpty()) {
             rec.put("tenant_id", resolvedTenant);
         }
-        if (isHomeHint != null && !rec.has("is_home")) {
+        if (isHomeHint != null) {
             rec.put("is_home", isHomeHint.booleanValue());
         }
         int ct = incoming.optInt("chatter_type", 0);
@@ -659,21 +644,22 @@ public final class ProfileCardSyncHelper {
     private static void probeSingleChatterViaSdk(final Context appCtx, final ClassLoader loader,
                                                  final String uid, final ArchiveScope pageOwner) {
         try {
-            Class<?> cmdClass = loader.loadClass(COMMAND_CLASS);
-            Object command = Enum.valueOf((Class<Enum>) cmdClass.asSubclass(Enum.class), "MGET_CHATTERS");
+            if (!ArchiveRuntime.isCurrent(pageOwner)) return;
+            final SdkBinding sdk = OrganizationApiCompat.sdk(loader);
+            Object command = sdk.command("MGET_CHATTERS");
             final Class<?> responseClass = loader.loadClass(CHATTERS_RESPONSE);
-            Object builder = loader.loadClass(CHATTERS_REQUEST + "$Builder").newInstance();
-            invokeSetter(builder, "chatter_ids", Collections.singletonList(uid));
-            invokeSetterIfPresent(builder, "is_from_server", Boolean.TRUE);
+            RequestBuilder builder = OrganizationApiCompat.newRequest(loader, CHATTERS_REQUEST);
+            builder.set("chatter_ids", Collections.singletonList(uid));
+            builder.setIfPresent("is_from_server", Boolean.TRUE);
             Class<?> stratClass = loader.loadClass(STRATEGY_CLASS);
-            Object forceServer = Enum.valueOf((Class<Enum>) stratClass.asSubclass(Enum.class), "FORCE_SERVER");
-            invokeSetterIfPresent(builder, "sync_data_strategy", forceServer);
+            Object forceServer = OrganizationApiCompat.constant(stratClass, "FORCE_SERVER");
+            builder.setIfPresent("sync_data_strategy", forceServer);
 
-            Class<?> cbIface = loader.loadClass(CALLBACK_CLASS);
+            Class<?> cbIface = sdk.callbackType();
             Object callback = Proxy.newProxyInstance(loader, new Class<?>[]{cbIface}, new InvocationHandler() {
                 @Override public Object invoke(Object proxy, Method method, Object[] args) {
                     if (method.getDeclaringClass() == Object.class) return handleObjectMethod(proxy, method, args);
-                    if ("onSuccess".equals(method.getName()) && args != null && args.length > 0
+                    if (sdk.isSuccess(method) && args != null && args.length > 0
                             && responseClass.isInstance(args[0])) {
                         final Object resp = args[0];
                         IO_EXEC.execute(new Runnable() {
@@ -691,9 +677,8 @@ public final class ProfileCardSyncHelper {
                                         }
                                     }
                                     JSONObject parsed = parseChatterObject(uid, chatter);
-                                    if (parsed == null) return;
-                                    ArchiveScope cur = pageOwner != null ? pageOwner : ArchiveRuntime.current(appCtx);
-                                    persistCapturedRecord(appCtx.getFilesDir(), cur, uid, uid,
+                                    if (parsed == null || !ArchiveRuntime.isCurrent(pageOwner)) return;
+                                    persistCapturedRecord(appCtx.getFilesDir(), pageOwner, uid, uid,
                                             parsed.optString("name", ""), parsed, true);
                                 } catch (Throwable ignored) { }
                             }
@@ -703,52 +688,8 @@ public final class ProfileCardSyncHelper {
                 }
             });
 
-            Class<?> parserIface = loader.loadClass(PARSER_CLASS);
-            Object parser = Proxy.newProxyInstance(loader, new Class<?>[]{parserIface}, new InvocationHandler() {
-                @Override public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-                    if (method.getDeclaringClass() == Object.class) return handleObjectMethod(proxy, method, args);
-                    if ("parse".equals(method.getName()) && args != null && args.length == 1
-                            && args[0] instanceof byte[]) {
-                        Object adapter = responseClass.getField("ADAPTER").get(null);
-                        return adapter.getClass().getMethod("decode", byte[].class).invoke(adapter, args[0]);
-                    }
-                    return defaultReturn(method.getReturnType());
-                }
-            });
-
-            Method sender = findSdkSenderMethod(loader.loadClass(SENDER_CLASS));
-            if (sender != null) {
-                sender.setAccessible(true);
-                sender.invoke(null, new Object[]{command, builder, callback, parser});
-            }
+            sdk.send(command, builder, callback, sdk.parser(responseClass));
         } catch (Throwable ignored) { }
-    }
-
-    private static Method findSdkSenderMethod(Class<?> senderClass) {
-        for (Method m : senderClass.getDeclaredMethods()) {
-            if (!"asynSendRequestNonWrap".equals(m.getName()) || !Modifier.isStatic(m.getModifiers())) continue;
-            Class<?>[] p = m.getParameterTypes();
-            if (p.length == 4 && p[0].getName().endsWith(".Command")
-                    && "com.squareup.wire.Message$Builder".equals(p[1].getName())
-                    && CALLBACK_CLASS.equals(p[2].getName())
-                    && PARSER_CLASS.equals(p[3].getName())) {
-                return m;
-            }
-        }
-        return null;
-    }
-
-    private static void invokeSetter(Object target, String name, Object arg) throws Exception {
-        for (Method m : target.getClass().getMethods()) {
-            if (name.equals(m.getName()) && m.getParameterTypes().length == 1) {
-                m.invoke(target, arg);
-                return;
-            }
-        }
-    }
-
-    private static void invokeSetterIfPresent(Object target, String name, Object arg) {
-        try { invokeSetter(target, name, arg); } catch (Throwable ignored) { }
     }
 
     public static String extractUidFromIntent(Intent it) {
@@ -762,11 +703,6 @@ public final class ProfileCardSyncHelper {
                     String s = String.valueOf(v).trim();
                     if (ProfileBulk.isValidNumericUid(s) && s.length() >= 5) return s;
                 }
-            }
-            for (String k : ex.keySet()) {
-                Object v = ex.get(k);
-                String s = v == null ? "" : String.valueOf(v).trim();
-                if (s.matches("\\d{15,20}")) return s;
             }
         } catch (Throwable ignored) { }
         return "";

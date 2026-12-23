@@ -32,6 +32,7 @@ public final class AiPeekBlock {
 
     /** setTag 键：已屏蔽过的节点，避免 setVisibility 反复重拦刷日志。 */
     static final int TAG_BLOCKED = 0x70e0b10c;
+    private static final String[] PEEK_TITLES = {"消息速览", "消息预览"};
 
     static final java.util.Set<TextView> BUSY = Collections.synchronizedSet(
             Collections.newSetFromMap(new WeakHashMap<TextView, Boolean>()));
@@ -118,14 +119,17 @@ public final class AiPeekBlock {
                 + AntiRecall.currentProcessName() + ")");
     }
 
-    /** 文案锚点：以「消息速览」开头。不含「屏蔽消息速览」「显示 AI 速览」「N 条新消息」。 */
+    /** 文案锚点：兼容客户端使用的「消息速览 / 消息预览」标题，不碰设置项和新消息按钮。 */
     static boolean isPeekText(String s) {
         if (s == null || s.length() == 0) return false;
         String text = s.trim();
-        if (!text.startsWith("消息速览")) return false;
-        if (text.length() == 4) return true;
-        char boundary = text.charAt(4);
-        return boundary == ':' || boundary == '：' || Character.isWhitespace(boundary);
+        for (String title : PEEK_TITLES) {
+            if (!text.startsWith(title)) continue;
+            if (text.length() == title.length()) return true;
+            char boundary = text.charAt(title.length());
+            if (boundary == ':' || boundary == '：' || Character.isWhitespace(boundary)) return true;
+        }
+        return false;
     }
 
     /** 是否速览节点本身（文案命中），不含「大树里夹带」。 */

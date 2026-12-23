@@ -242,7 +242,7 @@ final class LogViewer {
             if (diagnostic && report != null) {
                 status.setText("原始记录 " + report.records + " 条 · 合并重复 " + report.duplicates + " 条"
                         + "\n异常记录 " + report.errors + " 条 · 最近更新 "
-                        + new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA).format(new java.util.Date()));
+                        + new java.text.SimpleDateFormat(MessageTimeFormat.DEFAULT, java.util.Locale.US).format(new java.util.Date()));
                 java.util.List<DiagLogSummary.Entry> selected = report.select(selectedFilter());
                 copy.setEnabled(rawMode || !selected.isEmpty());
                 if (rawMode) {

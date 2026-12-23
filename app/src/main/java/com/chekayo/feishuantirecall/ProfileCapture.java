@@ -1,7 +1,7 @@
 package com.chekayo.feishuantirecall;
 
 import android.app.Activity;
-import android.os.Bundle;
+import android.app.Instrumentation;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -30,42 +30,19 @@ public final class ProfileCapture {
         if (!PKG.equals(AntiRecall.currentProcessName())) return;
         try { AccountPaths.bind(null, PKG); } catch (Throwable ignored) {}
 
-        int hookedActivities = 0;
-        for (final String actName : ProfileCardSyncHelper.PROFILE_ACTIVITIES) {
-            try {
-                HookBridge.findAndHookMethod(actName, classLoader, "onCreate", new Class<?>[]{Bundle.class},
-                        "profilecapture.onCreate." + actName, new HookBridge.Callback() {
-                    @Override protected void after(HookBridge.CallFrame param) {
-                        final Activity act = (Activity) param.thisObject;
-                        final ArchiveScope owner = ArchiveRuntime.current(act);
-                        synchronized (OWNERS) { OWNERS.put(act, owner); }
-                        ProfileCardSyncHelper.onProfileActivityCreated(act, classLoader, owner);
-                        Handler h = new Handler(Looper.getMainLooper());
-                        for (long d : new long[]{1500L, 3000L, 5000L, 8000L}) {
-                            HotReloadSafety.beginDelayedTask("profilecapture.scrape-delayed");
-                            h.postDelayed(new Runnable() {
-                                @Override public void run() {
-                                    try {
-                                        if (act.isFinishing() || act.isDestroyed()) return;
-                                        ArchiveScope savedOwner;
-                                        synchronized (OWNERS) { savedOwner = OWNERS.get(act); }
-                                        ProfileCardSyncHelper.scrapeActivity(act, savedOwner);
-                                    } catch (Throwable t) {
-                                        HookBridge.log("[fucklark] scrape err " + t);
-                                    } finally {
-                                        HotReloadSafety.endDelayedTask("profilecapture.scrape-delayed");
-                                    }
-                                }
-                            }, d);
-                        }
+        try {
+            HookBridge.hookAllMethods(Instrumentation.class, "callActivityOnCreate",
+                    "profilecapture.activityCreated", new HookBridge.Callback() {
+                @Override protected void after(HookBridge.CallFrame frame) {
+                    if (frame.args.length == 0 || !(frame.args[0] instanceof Activity)) return;
+                    Activity activity = (Activity) frame.args[0];
+                    if (ProfileActivityRoutes.isProfilePage(activity, packageName)) {
+                        capturePage(activity, classLoader);
                     }
-                });
-                hookedActivities++;
-                HookBridge.log("[fucklark] ProfileCapture hooked " + actName + ".onCreate");
-            } catch (Throwable ignored) { }
-        }
-        if (hookedActivities == 0) {
-            HookBridge.log("[fucklark] ProfileCapture 未找到资料页 Activity (V4/V3)");
+                }
+            });
+        } catch (Throwable error) {
+            Diag.once("资料卡生命周期入口不可用: " + error.getClass().getSimpleName());
         }
 
         try {
@@ -76,5 +53,31 @@ public final class ProfileCapture {
                 }
             });
         } catch (Throwable ignored) { }
+    }
+
+    private static void capturePage(final Activity activity, ClassLoader loader) {
+        if (!Config.resign) return;
+        final ArchiveScope owner = ArchiveRuntime.current(activity);
+        if (owner == null) return;
+        synchronized (OWNERS) {
+            if (OWNERS.containsKey(activity)) return;
+            OWNERS.put(activity, owner);
+        }
+        ProfileCardSyncHelper.onProfileActivityCreated(activity, loader, owner);
+        Handler main = new Handler(Looper.getMainLooper());
+        for (long delay : new long[]{1500L, 3000L, 5000L, 8000L}) {
+            HotReloadSafety.beginDelayedTask("profilecapture.scrape-delayed");
+            main.postDelayed(new Runnable() {
+                @Override public void run() {
+                    try {
+                        if (ArchiveRuntime.isCurrent(owner)) ProfileCardSyncHelper.scrapeActivity(activity, owner);
+                    } catch (Throwable error) {
+                        Diag.once("读取资料卡页面失败: " + error.getClass().getSimpleName());
+                    } finally {
+                        HotReloadSafety.endDelayedTask("profilecapture.scrape-delayed");
+                    }
+                }
+            }, delay);
+        }
     }
 }

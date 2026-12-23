@@ -33,17 +33,16 @@ public class RestrictedModeUnlock {
         //    5 个判定(canCopy/Forward/Download/Screenshot/Sticker)因 !getSwitch() 短路全部放行。
         try {
             Class<?> setting = cl.loadClass("com.ss.android.lark.chat.entity.chat.Chat$RestrictedModeSetting");
-            Method m = setting.getDeclaredMethod("getSwitch");
-            HookBridge.hook(m, "restrict.getSwitch", new HookBridge.Callback() {
-                @Override protected void before(HookBridge.CallFrame p) {
-                    if (Config.restrictunlock) p.setResult(false);   // 保密开关=关 -> 复制/转发/下载等全放行
-                }
-            });
-            HookBridge.log("[fucklark] 解除保密模式限制: Chat$RestrictedModeSetting.getSwitch 已 hook (进程 "
-                    + AntiRecall.currentProcessName() + ")");
+            int hooked = hookRestrictedBooleanGetters(setting);
+            HookBridge.log("[fucklark] 解除保密模式限制: RestrictedModeSetting 动态门禁已 hook " + hooked
+                    + " 个 (进程 " + AntiRecall.currentProcessName() + ")");
         } catch (Throwable t) {
             HookBridge.log("[fucklark] restricted-mode unlock(getSwitch) install failed: " + t);
         }
+
+        // 旧版 v0 的 canCopy/canDownload 判定在部分 8.x 构建中仍存在，但 getter
+        // 名字已经漂移。按 Chat 参数和 boolean 返回值挂兜底，避免复制菜单继续置灰。
+        hookChatActionGates(cl);
 
         // ② 兜底: 逐消息 disabledAction 门禁拦截器 -> 强制 false(不拦)
         try {
@@ -184,6 +183,71 @@ public class RestrictedModeUnlock {
                     + " 个 (进程 " + AntiRecall.currentProcessName() + ")");
         } catch (Throwable t) {
             HookBridge.log("[fucklark] noaudit-all(AuditManager) install failed: " + t);
+        }
+    }
+
+    static int hookRestrictedBooleanGetters(Class<?> setting) {
+        int n = 0;
+        Method sole = null;
+        int booleanCount = 0;
+        for (Method m : setting.getDeclaredMethods()) {
+            if (m.isSynthetic() || m.isBridge() || m.getParameterTypes().length != 0) continue;
+            if (m.getReturnType() != boolean.class && m.getReturnType() != Boolean.class) continue;
+            sole = m;
+            booleanCount++;
+            String name = m.getName().toLowerCase(java.util.Locale.ROOT);
+            if (!(name.equals("getswitch") || name.contains("restrict") || name.contains("switch")
+                    || name.contains("secure") || name.contains("confidential"))) continue;
+            final Method target = m;
+            HookBridge.hook(target, "restrict.setting#" + n, new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
+                    if (Config.restrictunlock) p.setResult(false);
+                }
+            });
+            n++;
+        }
+        if (n == 0 && booleanCount == 1 && sole != null) {
+            final Method target = sole;
+            HookBridge.hook(target, "restrict.setting.sole", new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
+                    if (Config.restrictunlock) p.setResult(false);
+                }
+            });
+            n = 1;
+        }
+        return n;
+    }
+
+    static void hookChatActionGates(ClassLoader cl) {
+        try {
+            Class<?> chat = cl.loadClass("com.ss.android.lark.chat.entity.chat.Chat");
+            int n = 0;
+            // v0 是 7.x/8.x 常见名称，a0..z0 覆盖后续 R8 重命名而不依赖具体字母。
+            String[] suffixes = new String[27];
+            suffixes[0] = "v0";
+            for (int i = 0; i < 26; i++) suffixes[i + 1] = String.valueOf((char) ('a' + i)) + "0";
+            for (String suffix : suffixes) {
+                    try {
+                        Class<?> gate = cl.loadClass("com.ss.android.lark.chat.utils." + suffix);
+                        for (Method m : gate.getDeclaredMethods()) {
+                            if (m.isSynthetic() || m.isBridge() || !java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                            if (m.getReturnType() != boolean.class && m.getReturnType() != Boolean.class) continue;
+                            Class<?>[] ps = m.getParameterTypes();
+                            if (ps.length != 1 || ps[0] != chat) continue;
+                            final Method target = m;
+                            HookBridge.hook(target, "restrict.chatgate." + suffix + "#" + n,
+                                    new HookBridge.Callback() {
+                                @Override protected void before(HookBridge.CallFrame p) {
+                                    if (Config.restrictunlock) p.setResult(true);
+                                }
+                            });
+                            n++;
+                        }
+                    } catch (ClassNotFoundException ignored) {}
+            }
+            if (n > 0) HookBridge.log("[fucklark] 复制/下载门禁动态兜底已 hook " + n + " 个");
+        } catch (Throwable t) {
+            HookBridge.log("[fucklark] chat action gate fallback failed: " + t);
         }
     }
 

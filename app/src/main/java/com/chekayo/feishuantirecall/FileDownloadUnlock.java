@@ -32,7 +32,9 @@ public class FileDownloadUnlock {
                 });
                 HookBridge.log("[fucklark] 解除下载限制: FileOpenUtils." + m.getName() + " 已 hook (进程 " + AntiRecall.currentProcessName() + ")");
             } else {
-                HookBridge.log("[fucklark] 解除下载限制: FileOpenUtils 无唯一无参 boolean 方法, 跳过(版本变动?)");
+                int fallback = hookDownloadBooleanFallback(foc);
+                HookBridge.log("[fucklark] 解除下载限制: FileOpenUtils 无唯一无参 boolean 方法, 动态候选已 hook "
+                        + fallback + " 个");
             }
         } catch (Throwable t) {
             HookBridge.log("[fucklark] download unlock(FileOpenUtils) install failed: " + t);
@@ -188,6 +190,24 @@ public class FileDownloadUnlock {
             }
         }
         return hit;
+    }
+
+    /** 新版 FileOpenUtils 增加重载后，按类内签名兜底，避免方法名漂移导致静默失效。 */
+    static int hookDownloadBooleanFallback(Class<?> c) {
+        int n = 0;
+        for (Method m : c.getDeclaredMethods()) {
+            if (m.isSynthetic() || m.isBridge() || !Modifier.isStatic(m.getModifiers())) continue;
+            if (m.getParameterTypes().length != 0
+                    || (m.getReturnType() != boolean.class && m.getReturnType() != Boolean.class)) continue;
+            final Method target = m;
+            HookBridge.hook(target, "dlunlock.fileopen.fallback#" + n, new HookBridge.Callback() {
+                @Override protected void before(HookBridge.CallFrame p) {
+                    if (Config.downloadunlock) p.setResult(false);
+                }
+            });
+            n++;
+        }
+        return n;
     }
 
     // static、单参=param、返回类型=ret 的方法(唯一命中: doDownloadCheck(PhotoItem)->DownloadCheckResult)

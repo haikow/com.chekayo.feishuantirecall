@@ -14,7 +14,7 @@ final class ResignedArchive {
             if (!ProfileBulk.isValidStoredKey(id)) continue;
             JSONObject profile = profiles.optJSONObject(id);
             if (profile == null || !profile.optBoolean("is_resigned", false) && !profile.optBoolean("legacy_was_resigned", false)) continue;
-            if (profile.optInt("chatter_type", 0) == DataViews.CHATTER_TYPE_BOT) continue;
+            if (ProfileBulk.isExcludedFromArchive(profile, "")) continue;
             JSONObject entry = result.optJSONObject(id);
             if (entry == null) {
                 entry = new JSONObject();
@@ -48,6 +48,10 @@ final class ResignedArchive {
         synchronized (Config.PROFILES_LOCK) {
             JSONObject before = file.isFile() ? new JSONObject(Config.read(file)) : new JSONObject();
             JSONObject next = combine(before, profiles, System.currentTimeMillis());
+            for (String id : LegacyArchiveMigration.keys(next)) {
+                if (ProfileBulk.isExcludedFromArchive(next.optJSONObject(id), "")
+                        || ProfileBulk.isExcludedFromArchive(profiles.optJSONObject(id), "")) next.remove(id);
+            }
             if (!before.toString().equals(next.toString())) Config.write(file, next.toString(1));
         }
     }

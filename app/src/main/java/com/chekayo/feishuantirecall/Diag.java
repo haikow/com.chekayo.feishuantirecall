@@ -23,7 +23,7 @@ public class Diag {
         FILE = new File(filesDir, "fucklark_log.txt");
     }
     static final int CAP = 256 * 1024;   // 256KB 上限
-    static final SimpleDateFormat TS = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US);
+    static final SimpleDateFormat TS = new SimpleDateFormat(MessageTimeFormat.DEFAULT, Locale.US);
 
     public static synchronized void w(String msg) {
         if (!Config.diaglog) return;   // 开关关闭 = 完全不写文件

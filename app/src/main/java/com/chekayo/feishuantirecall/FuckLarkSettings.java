@@ -46,6 +46,9 @@ public class FuckLarkSettings {
 
     private static final String[] ABOUT_ANCHORS = { "关于飞书", "About Lark", "About Feishu" };
     private static final String[] LOGOUT_ANCHORS = { "退出登录", "Log Out" };
+    private static final String[] NAVIGATION_ANCHORS = { "通用", "通知", "隐私", "General", "Notifications", "Privacy" };
+    private static final java.util.Set<View> PENDING_SETTINGS_ROOTS =
+            java.util.Collections.newSetFromMap(new java.util.WeakHashMap<View, Boolean>());
 
     static boolean isLarkFamily(String pkg) { return PKG_FEISHU.equals(pkg) || PKG_LARK.equals(pkg); }
 
@@ -59,7 +62,6 @@ public class FuckLarkSettings {
 
     /** 多目标 hook：任一设置页类存在即挂 onResume，保证有「模块设置」入口。 */
     static void hookSettingPages(ClassLoader cl) {
-        boolean any = false;
         for (String name : SETTING_HOOK_TARGETS) {
             try {
                 HookBridge.findAndHookMethod(name, cl, "onResume", new Class<?>[0],
@@ -71,25 +73,31 @@ public class FuckLarkSettings {
                         }
                     });
                 HookBridge.log("[fucklark] 已 hook 设置页 " + name);
-                any = true;
             } catch (Throwable ignored) { /* 该版本类名不存在，试下一个 */ }
         }
-        if (!any) {
+        for (String contract : new String[] {"androidx.fragment.app.Fragment", "android.app.Fragment"}) {
             try {
-                HookBridge.hookMethod(android.app.Activity.class, "onResume", new Class<?>[0],
-                        "settings.Activity#onResume", new HookBridge.Callback() {
+                HookBridge.findAndHookMethod(contract, cl, "performResume", new Class<?>[0],
+                        "settings.lifecycle." + contract, new HookBridge.Callback() {
                     @Override protected void after(HookBridge.CallFrame param) {
                         try {
-                            android.app.Activity a = (android.app.Activity) param.thisObject;
-                            String n = a.getClass().getName();
-                            if (n.contains("setting") || n.contains("Setting")) injectActivity(a);
+                            Object view = Reflect.callMethod(param.thisObject, "getView");
+                            if (view instanceof View) inspectSettingsRoot((View) view);
                         } catch (Throwable ignored) {}
                     }
                 });
-                HookBridge.log("[fucklark] 设置页类未命中，已 hook Activity.onResume 兜底");
-            } catch (Throwable t) {
-                HookBridge.log("[fucklark] hook 设置入口失败 " + t);
-            }
+            } catch (Throwable ignored) { }
+        }
+        try {
+            HookBridge.hookMethod(android.app.Activity.class, "onPostResume", new Class<?>[0],
+                    "settings.lifecycle.Activity", new HookBridge.Callback() {
+                @Override protected void after(HookBridge.CallFrame param) {
+                    android.app.Activity activity = (android.app.Activity) param.thisObject;
+                    inspectSettingsRoot(activity.findViewById(android.R.id.content));
+                }
+            });
+        } catch (Throwable error) {
+            Diag.once("设置页生命周期探测不可用: " + error.getClass().getSimpleName());
         }
     }
 
@@ -99,9 +107,48 @@ public class FuckLarkSettings {
         injectIntoRoot((View) v);
     }
 
-    static void injectActivity(android.app.Activity a) {
-        View content = a.findViewById(android.R.id.content);
-        if (content != null) injectIntoRoot(content);
+    private static void inspectSettingsRoot(final View root) {
+        if (!(root instanceof ViewGroup) || !PKG.equals(root.getContext().getPackageName())
+                || root.findViewWithTag(ROW_TAG) != null || !PENDING_SETTINGS_ROOTS.add(root)) return;
+        if (!root.postDelayed(new Runnable() {
+            @Override public void run() {
+                PENDING_SETTINGS_ROOTS.remove(root);
+                if (!root.isShown() || root.findViewWithTag(ROW_TAG) != null) return;
+                ViewGroup settings = findSettingsMenu((ViewGroup) root);
+                if (settings != null) injectIntoRoot(settings);
+            }
+        }, 250)) PENDING_SETTINGS_ROOTS.remove(root);
+    }
+
+    private static ViewGroup findSettingsMenu(ViewGroup root) {
+        View about = settingsRow(findAnyTextView(root, ABOUT_ANCHORS));
+        View logout = settingsRow(findAnyTextView(root, LOGOUT_ANCHORS));
+        if (about == null || logout == null || about == logout) return null;
+        for (View parent = about; parent instanceof ViewGroup; ) {
+            ViewGroup group = (ViewGroup) parent;
+            View navigation = settingsRow(findAnyTextView(group, NAVIGATION_ANCHORS));
+            if (isDescendant(group, logout) && navigation != null && navigation != about && navigation != logout) {
+                return group;
+            }
+            if (group == root || !(group.getParent() instanceof View)) break;
+            parent = (View) group.getParent();
+        }
+        return null;
+    }
+
+    private static View settingsRow(View label) {
+        for (int i = 0; label != null && i < 5; i++) {
+            if (label.isClickable() && label.isShown()) return label;
+            label = label.getParent() instanceof View ? (View) label.getParent() : null;
+        }
+        return null;
+    }
+
+    private static boolean isDescendant(ViewGroup group, View child) {
+        while (child != null && child != group) {
+            child = child.getParent() instanceof View ? (View) child.getParent() : null;
+        }
+        return child == group;
     }
 
     static void injectIntoRoot(final View root) {
@@ -265,6 +312,8 @@ public class FuckLarkSettings {
 
     /** 找设置页内容列表：优先 setting container / SettingGroupLayout 的父级。 */
     static ViewGroup findSettingsList(ViewGroup root) {
+        ViewGroup menu = findSettingsMenu(root);
+        if (menu != null) return menu;
         try {
             int id = root.getResources().getIdentifier("container", "id", PKG);
             if (id != 0) {

@@ -123,10 +123,10 @@ public final class RelatedKnowledgeBlock {
         return hasAi;
     }
 
-    private static String resourceName(View v) {
+    static String resourceName(View v) {
         if (v == null) return "";
         int id = v.getId();
-        if (id == View.NO_ID || (id >>> 24) != 0x7f) return "";
+        if (id == View.NO_ID) return "";
         android.content.res.Resources resources = v.getResources();
         if (resources == null) return "";
         synchronized (RESOURCE_NAMES) {
@@ -139,9 +139,9 @@ public final class RelatedKnowledgeBlock {
             if (cached != null) return cached;
             String name;
             try { name = resources.getResourceEntryName(id); }
-            catch (Throwable ignored) { name = ""; }
-            if (name == null) name = "";
-            // 空串也缓存，避免无效 ID 反复抛资源异常。
+            catch (Throwable ignored) { return ""; }
+            if (name == null || name.length() == 0) return "";
+            // 分包/动态特性资源可能在首次查询后才装载，失败项不缓存以便后续重试。
             names.put(id, name);
             return name;
         }

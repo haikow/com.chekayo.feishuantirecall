@@ -57,7 +57,7 @@ public class ProfileBulk {
         HashMap<String, Integer> tenantCounts = new HashMap<String, Integer>();
         for (int i = 0; i < rows.length(); i++) {
             JSONObject row = rows.optJSONObject(i);
-            if (row == null || parseChatterType(row.optString("chatter_type", "")) == 2) continue;
+            if (row == null || isExcludedFromArchive(row, "")) continue;
             String tenant = row.optString("tenant_id", "").trim();
             if (tenant.isEmpty() || "0".equals(tenant)) continue;
             Integer count = tenantCounts.get(tenant);
@@ -72,6 +72,7 @@ public class ProfileBulk {
             }
         }
         long now = System.currentTimeMillis();
+        int saved = 0;
         synchronized (Config.PROFILES_LOCK) {
             JSONObject all = profilesJson.exists() && profilesJson.length() > 0
                     ? new JSONObject(readFile(profilesJson)) : new JSONObject();
@@ -79,7 +80,7 @@ public class ProfileBulk {
             JSONObject before = new JSONObject(all.toString());
             for (int i = 0; i < rows.length(); i++) {
                 JSONObject row = rows.optJSONObject(i);
-                if (row == null) continue;
+                if (row == null || isExcludedFromArchive(row, homeTenant)) continue;
                 String uid = row.optString("id", "").trim();
                 if (!isValidNumericUid(uid)) continue;
                 JSONObject rec = all.optJSONObject(uid);
@@ -102,9 +103,7 @@ public class ProfileBulk {
                     rec.put("profile_update_time", row.optLong("profile_update_time"));
                 }
                 String tenant = row.optString("tenant_id", "").trim();
-                if (row.has("is_home")) rec.put("is_home", row.optBoolean("is_home"));
-                else if (homeTenant != null && !tenant.isEmpty() && !"0".equals(tenant))
-                    rec.put("is_home", homeTenant.equals(tenant));
+                if (ArchiveScope.validId(tenant)) rec.put("is_home", true);
                 long incomingUpdate = parseTimestamp(row.optString("update_time", ""));
                 long storedUpdate = rec.optLong("update_time", 0);
                 boolean older = incomingUpdate > 0 && storedUpdate > incomingUpdate;
@@ -125,6 +124,7 @@ public class ProfileBulk {
                 rec.put("api_at", now);
                 rec.put("roster_at", now);
                 all.put(uid, rec);
+                saved++;
             }
             EmploymentEvents.observe(profilesJson, before, all);
             writeAtomic(profilesJson, all.toString(1));
@@ -132,7 +132,7 @@ public class ProfileBulk {
         }
         ArchiveSync.pushProfiles();
         ArchiveSync.pushResigned();
-        return rows.length();
+        return saved;
     }
 
     private static long parseTimestamp(String value) {
@@ -151,10 +151,11 @@ public class ProfileBulk {
             String line;
             while ((line = br.readLine()) != null) {
                 String t = quickField(line, "tenant_id");
-                if (t == null || t.isEmpty() || "0".equals(t)) continue;
+                int chatterType = parseChatterType(quickField(line, "chatter_type"));
+                if (!ArchiveScope.validId(t) || chatterType == 2) continue;
                 Integer c = allTcount.get(t);
                 allTcount.put(t, c == null ? 1 : c + 1);
-                if ("1".equals(quickField(line, "chatter_type"))) {
+                if (chatterType == 1) {
                     Integer uc = userTcount.get(t);
                     userTcount.put(t, uc == null ? 1 : uc + 1);
                 }
@@ -201,10 +202,11 @@ public class ProfileBulk {
                 String tid = row.optString("tenant_id", "").trim();
                 boolean validTid = !tid.isEmpty() && !"0".equals(tid);
                 u.put("tenant_id", validTid ? tid : "");
-                u.put("is_home", validTid && home != null && home.equals(tid));
+                if (validTid && home != null) u.put("is_home", home.equals(tid));
                 u.put("is_resigned", "1".equals(row.optString("is_resigned", "")));
                 int chatterType = parseChatterType(row.optString("chatter_type", ""));
                 if (chatterType > 0) u.put("chatter_type", chatterType);
+                if (isExcludedFromArchive(u, home)) continue;
 
                 if (blob != null && blob.length > 0) {
                     HashMap<String, String> sec = new HashMap<String, String>();
@@ -312,6 +314,27 @@ public class ProfileBulk {
         if ("1".equals(t) || "USER".equalsIgnoreCase(t)) return 1;
         if ("2".equals(t) || "BOT".equalsIgnoreCase(t)) return 2;
         return 0;
+    }
+
+    static boolean isExcludedFromArchive(JSONObject row, String bucketTenant) {
+        if (row == null) return false;
+        if (parseChatterType(row.optString("chatter_type", "")) == 2) return true;
+        String tenant = row.optString("tenant_id", "").trim();
+        if (!ArchiveScope.validId(tenant)) return false;
+        return !row.optBoolean("is_home", true) || (ArchiveScope.validId(bucketTenant) && !bucketTenant.equals(tenant));
+    }
+
+    static boolean hasColleagueEvidence(JSONObject row) {
+        if (row == null || isExcludedFromArchive(row, "")) return false;
+        if (row.optBoolean("is_resigned") || row.optBoolean("legacy_was_resigned")) return true;
+        if (!row.optBoolean("is_home", true)) return false;
+        if (parseChatterType(row.optString("chatter_type", "")) == 1
+                || row.optLong("basic_verified_at", 0) > 0 || row.optLong("profile_verified_at", 0) > 0) return true;
+        for (String field : new String[] {"department", "email", "employee_id", "position", "leader", "phone"}) {
+            String value = row.optString(field, "").trim();
+            if (isPrintableText(value) && !"null".equalsIgnoreCase(value)) return true;
+        }
+        return false;
     }
 
     /** 清理历史 profiles.json 中非法/拼串垃圾键及损坏的公司名字段，返回清理条目数。 */

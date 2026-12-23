@@ -6,8 +6,6 @@ import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Path;
-import android.graphics.Matrix;
-import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.Looper;
@@ -229,8 +227,6 @@ final class RecallBubbleUi {
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         final float density;
         final Path path = new Path();
-        final Matrix transform = new Matrix();
-        final RectF source = new RectF(), target = new RectF();
         final java.lang.ref.WeakReference<View> host;
         Border(View view, float density) {
             host = new java.lang.ref.WeakReference<View>(view);
@@ -270,19 +266,20 @@ final class RecallBubbleUi {
                 canvas.drawText(fittedHint.toString(), 6 * density, view.getHeight() - 7 * density, hintPaint);
                 return;
             }
-            float inset = paint.getStrokeWidth() / 2;
-            if (view == null || outline == null || getBounds().width() <= 2 * inset
-                    || getBounds().height() <= 2 * inset) return;
+            if (view == null || outline == null || getBounds().isEmpty()) return;
             try {
-                // 先取宿主实际使用的整数边界，再缩放私有 Path；小数边界会撞宿主缓存键。
+                // 复用宿主整数边界生成的原始轮廓。缩放整条 Path 会同时拉伸圆角，
+                // 不同尺寸/密度下描边会变形；将描边裁进原轮廓即可保证线条完全位于气泡内。
                 int width = view.getWidth(), height = view.getHeight();
                 Path cached = (Path) outline.invoke(view, 0f, 0f, (float) width, (float) height);
                 path.set(cached);
-                source.set(0, 0, width, height);
-                target.set(inset, inset, width - inset, height - inset);
-                transform.setRectToRect(source, target, Matrix.ScaleToFit.FILL);
-                path.transform(transform);
-                canvas.drawPath(path, paint);
+                int save = canvas.save();
+                try {
+                    canvas.clipPath(path);
+                    canvas.drawPath(path, paint);
+                } finally {
+                    canvas.restoreToCount(save);
+                }
             } catch (Throwable ignored) { /* Unknown shape: do not invent a rectangle. */ }
         }
         @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); invalidateSelf(); }

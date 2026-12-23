@@ -28,7 +28,7 @@
 __attribute__((visibility("hidden"))) void resign_maintain_hooks();
 
 // 诊断日志: 追加到飞书私有目录的统一日志文件(与 Java 侧 Diag.java 同一个文件),
-// 供终端用户在设置面板一键复制发作者排查“防撤回不生效”。带 MM-dd HH:mm:ss 时间戳。
+// 供终端用户在设置面板一键复制发作者排查“防撤回不生效”。带 yyyy-MM-dd HH:mm:ss 时间戳。
 static volatile int g_diag_log = 0;   // 诊断日志开关(Java 经 nativeSetDiag 设置); 0=不写文件
 
 // 业务文件目录与用户可见诊断日志目录分离；日志统一放 files 根目录。
@@ -61,7 +61,7 @@ static void flog(const char *fmt, ...) {
     struct tm tmv;
     localtime_r(&t, &tmv);
     char ts[24];
-    strftime(ts, sizeof ts, "%m-%d %H:%M:%S", &tmv);
+    strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", &tmv);
     fputs(ts, f);
     fputc(' ', f);
     va_list ap;

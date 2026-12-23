@@ -1,11 +1,11 @@
 {
-  "versionCode": 1041,
-  "versionName": "1.8.19-api102",
+  "versionCode": 1042,
+  "versionName": "1.8.20-api102",
+  "changelog": "· 修复多账号及历史企业档案归档迁移、筛选和兼容问题。\n· 提升飞书 8.x 组织架构、同事资料卡与消息时间显示的适配稳定性。\n· 修复消息速览与相关知识屏蔽、撤回消息描边，以及受限会话下载和复制功能。\n· 补充档案迁移、组织资料及消息显示回归测试。",
   "channel": "https://t.me/fucklark",
-  "changelog": "· 修复升级 1.8.18 后无法查看过往账号/旧企业历史离职名单与全员档案的问题：默认恢复跨全部账号及历史存档的只读去重聚合展示，并自动推导补齐企业名称。\n· 离职名单与全员档案顶部新增「查看范围」切换条，支持在「全部账号（含过往存档）」「仅当前账号」及各历史企业/历史登录账号间一键筛选，保持当前账号采集写入与新离职提醒严格隔离。\n· 补齐过往与当前同事详情页「打开资料卡」能力（飞书内设置与桌面 FeishuKit 入口双端可用），并适配飞书 8.x UserProfileActivityV4：再次打开前同事资料卡发现已离职时，立即保留原有部门/职务明细并同步更新至离职名单。\n· 修复飞书定制版及 API 102 下防已读回复后不补报已读、Android 11+ 包可见性导致配置源 Unknown authority 及 ColorOS 打开桌面端拉取同步失败的问题（#16）。\n· 贡献者名单新增 @a251231。",
   "downloads": [
-    "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/41-1.8.19",
+    "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/42-1.8.20",
     "https://t.me/fucklark"
   ],
-  "download": "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/41-1.8.19"
+  "download": "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/42-1.8.20"
 }

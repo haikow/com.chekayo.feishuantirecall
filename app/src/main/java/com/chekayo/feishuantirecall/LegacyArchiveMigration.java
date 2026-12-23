@@ -128,11 +128,15 @@ public final class LegacyArchiveMigration {
         if (input == null) return;
         String id = uid(input.optString("id", input.optString("chatter_id", key)));
         if (id.isEmpty() || !key.isEmpty() && !id.equals(uid(key))) return;
+        if (ProfileBulk.isExcludedFromArchive(input, "")) {
+            knownTenants.put(id, "__EXCLUDED__");
+            return;
+        }
         String owner = normalizeTenant(input.optString("tenant_id", ""));
         if (owner.isEmpty()) return;
         String existing = knownTenants.get(id);
         if (existing == null) knownTenants.put(id, owner);
-        else if (!existing.equals(owner)) knownTenants.put(id, "__CONFLICT__");
+        else if (!"__EXCLUDED__".equals(existing) && !existing.equals(owner)) knownTenants.put(id, "__CONFLICT__");
     }
 
     private static String normalizeTenant(String value) {
@@ -170,9 +174,10 @@ public final class LegacyArchiveMigration {
     private static void accept(JSONObject out, String key, JSONObject input, String tenant,
                                boolean retired, Map<String, String> knownTenants,
                                boolean allowMissingTenant) throws Exception {
-        if (input == null) return;
+        if (input == null || ProfileBulk.isExcludedFromArchive(input, "")) return;
         String id = uid(input.optString("id", input.optString("chatter_id", key)));
         if (id.isEmpty() || !key.isEmpty() && !id.equals(uid(key))) return;
+        if ("__EXCLUDED__".equals(knownTenants.get(id))) return;
         String owner = normalizeTenant(input.optString("tenant_id", ""));
         if (owner.isEmpty() && knownTenants != null) owner = normalizeTenant(knownTenants.get(id));
         if (!owner.isEmpty()) {
@@ -186,7 +191,7 @@ public final class LegacyArchiveMigration {
             String value = input.optString(field, "").trim();
             if (!value.isEmpty() && value.length() <= 8192 && !"null".equals(value)) row.put(field, value);
         }
-        int chatterType = input.optInt("chatter_type", 0);
+        int chatterType = ProfileBulk.parseChatterType(input.optString("chatter_type", ""));
         if (chatterType > 0) row.put("chatter_type", chatterType);
         for (String field : new String[] {"is_resigned", "is_frozen", "is_registered"}) {
             Object value = input.opt(field);
@@ -234,7 +239,8 @@ public final class LegacyArchiveMigration {
             int changed = 0;
             for (String id : keys(candidates)) {
                 JSONObject row = candidates.optJSONObject(id);
-                if (row == null || !id.equals(uid(id)) || !tenant.equals(row.optString("tenant_id"))) continue;
+                if (row == null || ProfileBulk.isExcludedFromArchive(row, tenant)
+                        || !id.equals(uid(id)) || !tenant.equals(row.optString("tenant_id"))) continue;
                 JSONObject record = current.optJSONObject(id);
                 boolean gone = row.optBoolean("legacy_was_resigned", false);
                 if (record == null && !localHistory && !rosterIds.contains(id) && !(gone && verifiedIds.contains(id))) continue;

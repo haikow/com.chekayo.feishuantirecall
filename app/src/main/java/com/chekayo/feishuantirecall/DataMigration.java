@@ -118,6 +118,7 @@ public final class DataMigration {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
+                    HistoricalArchiveScanner.compactStoredArchives(activity.getFilesDir());
                     List<FileItem> files = collect(activity.getFilesDir());
                     OutputStream raw = activity.getContentResolver().openOutputStream(uri, "w");
                     if (raw == null) throw new Exception("目标文件不可写");
@@ -162,6 +163,7 @@ public final class DataMigration {
                         atomicCopy(new File(stage, path), new File(root, path));
                         restored++;
                     }
+                    HistoricalArchiveScanner.compactStoredArchives(root);
                     Config.setFilesDir(root);
                     Config.load();
                     Config.syncAfterRestore(activity);

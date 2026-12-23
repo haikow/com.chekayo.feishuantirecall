@@ -7,6 +7,8 @@ import android.os.HandlerThread;
 import com.chekayo.feishuantirecall.Config;
 import com.chekayo.feishuantirecall.ProfileBulk;
 import com.chekayo.feishuantirecall.LegacyArchiveMigration;
+import com.chekayo.larkresign.OrganizationApiCompat.RequestBuilder;
+import com.chekayo.larkresign.OrganizationApiCompat.SdkBinding;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -15,7 +17,6 @@ import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -29,7 +30,6 @@ import java.util.List;
  */
 final class OrganizationApiCollector {
     private static final String TAG = "LarkOrgApi";
-    private static final String COMMAND_CLASS = "com.bytedance.lark.pb.basic.v1.Command";
     private static final String STRATEGY_CLASS = "com.bytedance.lark.pb.basic.v1.SyncDataStrategy";
     private static final String DEPT_REQUEST = "com.bytedance.lark.pb.contact.v1.GetSubordinateDepartmentsRequest";
     private static final String DEPT_RESPONSE = "com.bytedance.lark.pb.contact.v1.GetSubordinateDepartmentsRequestResponse";
@@ -39,9 +39,6 @@ final class OrganizationApiCollector {
     private static final String PROFILE_RESPONSE = "com.bytedance.lark.pb.contact.v2.GetUserProfileResponse";
     private static final String CHATTERS_REQUEST = "com.bytedance.lark.pb.contact.v1.MGetChattersRequest";
     private static final String CHATTERS_RESPONSE = "com.bytedance.lark.pb.contact.v1.MGetChattersResponse";
-    private static final String CALLBACK = "com.larksuite.framework.callback.IGetDataCallback";
-    private static final String SENDER = "com.ss.android.lark.sdk.SdkSender";
-    private static final String PARSER = "com.ss.android.lark.sdk.SdkSender$IParser";
     private static final int PAGE_SIZE = 100;
     // 防止畸形响应无限扩张；正常大组织通过分段断点继续，不在 2000 人处截断。
     private static final int MAX_DEPARTMENTS = 100000;
@@ -173,8 +170,7 @@ final class OrganizationApiCollector {
                 return;
             }
             run.importedLegacy += earlyMigrated;
-            Class<?> builder = hostLoader.loadClass(DEPT_REQUEST + "$Builder");
-            Object requestBuilder = builder.newInstance();
+            RequestBuilder requestBuilder = OrganizationApiCompat.newRequest(hostLoader, DEPT_REQUEST);
             setEnum(requestBuilder, "sync_data_strategy", STRATEGY_CLASS, "FORCE_SERVER");
             send("GET_SUBORDINATE_DEPARTMENTS", requestBuilder, DEPT_RESPONSE,
                     new ResponseHandler() {
@@ -229,6 +225,9 @@ final class OrganizationApiCollector {
         int basicIndex, importedLegacy, cachedProfiles, skippedSmsProfiles;
         boolean basicPrepared, basicComplete, basicRequest;
         int expectedMemberCount = -1;
+        int rosterStatusUnknown;
+        int historicalStatusUnknown;
+        boolean legacyReplicaUnavailable;
 
         Run(long generation, File destination, String account, ClassLoader loader) {
             id = generation; this.destination = destination; this.account = account; this.loader = loader;
@@ -300,15 +299,15 @@ final class OrganizationApiCollector {
             }
             departmentRequest = true;
             try {
-                Object b = hostLoader.loadClass(COMBINED_REQUEST + "$Builder").newInstance();
-                set(b, "department_id", page.departmentId);
-                set(b, "offset", Integer.valueOf(page.departmentOffset));
-                set(b, "count", Integer.valueOf(PAGE_SIZE));
-                set(b, "chatter_offset", Integer.valueOf(page.chatterOffset));
-                set(b, "chatter_count", Integer.valueOf(PAGE_SIZE));
-                set(b, "need_path", Boolean.TRUE);
-                set(b, "sub_department_paging", Boolean.TRUE);
-                set(b, "use_display_order", Boolean.TRUE);
+                RequestBuilder b = OrganizationApiCompat.newRequest(hostLoader, COMBINED_REQUEST);
+                b.set("department_id", page.departmentId);
+                b.set("offset", Integer.valueOf(page.departmentOffset));
+                b.set("count", Integer.valueOf(PAGE_SIZE));
+                b.set("chatter_offset", Integer.valueOf(page.chatterOffset));
+                b.set("chatter_count", Integer.valueOf(PAGE_SIZE));
+                b.set("need_path", Boolean.TRUE);
+                b.set("sub_department_paging", Boolean.TRUE);
+                b.set("use_display_order", Boolean.TRUE);
                 send("GET_DEPARTMENT_COMBINE_CHAT", b, COMBINED_RESPONSE,
                         new ResponseHandler() {
                     @Override public void onResponse(Object response) {
@@ -395,6 +394,12 @@ final class OrganizationApiCollector {
             basicPrepared = true;
             try {
                 localLegacy = LegacyArchiveMigration.scan(appContext.getFilesDir(), scope.tenant, scope.account, true);
+                if (current(id)) importedLegacy += LegacyArchiveMigration.importRows(destination, localLegacy,
+                        scope.tenant, rosterIds, verifiedIds, true);
+            } catch (Exception error) {
+                recordFailure("读取宿主旧档案", error);
+            }
+            try {
                 int offset = 0;
                 for (int page = 0; page < 10000 && current(id); page++) {
                     android.os.Bundle request = new android.os.Bundle();
@@ -402,7 +407,10 @@ final class OrganizationApiCollector {
                     request.putString("source", scope.source); request.putLong("revision", scope.revision); request.putInt("offset", offset);
                     android.os.Bundle reply = appContext.getContentResolver().call(
                             android.net.Uri.parse("content://com.chekayo.feishuantirecall.config"), "archiveLegacyCandidates", null, request);
-                    if (reply == null) break;
+                    if (reply == null) {
+                        legacyReplicaUnavailable = true;
+                        break;
+                    }
                     JSONArray rows = new JSONArray(reply.getString("json", "[]"));
                     for (int i = 0; i < rows.length(); i++) LegacyArchiveMigration.merge(remoteLegacy, rows.getJSONObject(i));
                     if (!reply.getBoolean("more")) break;
@@ -410,10 +418,10 @@ final class OrganizationApiCollector {
                     if (next <= offset) throw new IllegalStateException("Legacy cursor stalled");
                     offset = next;
                 }
-                // 只有当前宿主自己的企业证据可直接迁入历史；模块旧副本必须再由 SDK 或宿主同 ID 佐证。
-                if (current(id)) importedLegacy += LegacyArchiveMigration.importRows(destination, localLegacy,
-                        scope.tenant, rosterIds, verifiedIds, true);
-            } catch (Throwable ignored) { errors++; android.util.Log.w(TAG, "读取旧版档案失败，保留原文件并继续组织采集"); }
+            } catch (Exception error) {
+                legacyReplicaUnavailable = true;
+                android.util.Log.w(TAG, "桌面历史档案暂不可用: " + error.getClass().getSimpleName());
+            }
             HashSet<String> unique = new HashSet<String>(members.keySet());
             unique.addAll(LegacyArchiveMigration.keys(localLegacy)); unique.addAll(LegacyArchiveMigration.keys(remoteLegacy));
             try {
@@ -443,8 +451,9 @@ final class OrganizationApiCollector {
             final ArrayList<String> batch = new ArrayList<String>(basicIds.subList(basicIndex, Math.min(basicIds.size(), basicIndex + 100)));
             basicIndex += batch.size(); basicRequest = true;
             try {
-                Object b = loader.loadClass(CHATTERS_REQUEST + "$Builder").newInstance();
-                set(b, "chatter_ids", batch); setIfPresent(b, "is_from_server", Boolean.TRUE);
+                RequestBuilder b = OrganizationApiCompat.newRequest(loader, CHATTERS_REQUEST);
+                b.set("chatter_ids", batch);
+                b.setIfPresent("is_from_server", Boolean.TRUE);
                 setEnum(b, "sync_data_strategy", STRATEGY_CLASS, "FORCE_SERVER");
                 send("MGET_CHATTERS", b, CHATTERS_RESPONSE, new ResponseHandler() {
                     @Override public void onResponse(Object response) {
@@ -453,15 +462,19 @@ final class OrganizationApiCollector {
                         handler.postDelayed(new Runnable() { @Override public void run() { nextBasicProfiles(); } }, PROFILE_DELAY_MS);
                     }
                 }, this);
-            } catch (Exception ignored) {
-                errors++; basicRequest = false;
+            } catch (Exception error) {
+                recordFailure("MGET_CHATTERS 构造或派发", error);
+                basicRequest = false;
                 handler.postDelayed(new Runnable() { @Override public void run() { nextBasicProfiles(); } }, PROFILE_DELAY_MS);
             }
         }
 
         void consumeBasicProfiles(List<String> requested, Object response) {
             Object values = field(field(response, "entity"), "chatters");
-            if (!(values instanceof java.util.Map)) { errors++; return; }
+            if (!(values instanceof java.util.Map)) {
+                recordFailure("读取 MGET_CHATTERS 成员映射", null);
+                return;
+            }
             for (Object chatter : ((java.util.Map<?, ?>) values).values()) {
                 String uid = string(field(chatter, "id"));
                 if (!requested.contains(uid) || !scope.tenant.equals(string(field(chatter, "tenant_id"))) || isBot(chatter)) continue;
@@ -536,23 +549,20 @@ final class OrganizationApiCollector {
             final String userId = profileIds.get(profileIndex++);
             profileRequest = true;
             try {
-                Object b = hostLoader.loadClass(PROFILE_REQUEST + "$Builder").newInstance();
-                set(b, "user_id", userId);
+                RequestBuilder b = OrganizationApiCompat.newRequest(hostLoader, PROFILE_REQUEST);
+                b.set("user_id", userId);
                 setEnum(b, "sync_data_strategy", STRATEGY_CLASS, "FORCE_SERVER");
                 setEnumIfPresent(b, "scene", PROFILE_REQUEST + "$Scene", "BY_USER_ID");
                 setEnumIfPresent(b, "source", "com.bytedance.lark.pb.basic.v1.ContactSource", "UNKNOWN_SOURCE");
-                setIfPresent(b, "need_audit", Boolean.TRUE);
-                setIfPresent(b, "is_support_one_way_relation", Boolean.TRUE);
-                setIfPresent(b, "is_support_memo_richtext", Boolean.TRUE);
-                setIfPresent(b, "use_new_layout", Boolean.TRUE);
+                b.setIfPresent("need_audit", Boolean.TRUE);
+                b.setIfPresent("is_support_one_way_relation", Boolean.TRUE);
+                b.setIfPresent("is_support_memo_richtext", Boolean.TRUE);
+                b.setIfPresent("use_new_layout", Boolean.TRUE);
                 send("GET_USER_PROFILE_V2", b, PROFILE_RESPONSE,
                         new ResponseHandler() {
                     @Override public void onResponse(Object response) {
                         try { mergeProfile(userId, response); }
-                        catch (Throwable e) {
-                            errors++;
-                            android.util.Log.w(TAG, "解析成员资料失败: " + e.getClass().getSimpleName());
-                        }
+                        catch (Exception error) { recordFailure("GET_USER_PROFILE_V2 解析成员资料", error); }
                         profileRequest = false;
                         consecutiveProfileErrors = 0;
                         if (++profilesSinceFlush >= 25) { flush(); saveCheckpoint(); }
@@ -563,7 +573,7 @@ final class OrganizationApiCollector {
                 }, this);
             } catch (Throwable e) {
                 profileRequest = false;
-                errors++;
+                recordFailure("GET_USER_PROFILE_V2 构造或派发", e);
                 if (++consecutiveProfileErrors >= 20) { finish(); return; }
                 handler.postDelayed(new Runnable() {
                     @Override public void run() { startProfiles(); }
@@ -658,7 +668,12 @@ final class OrganizationApiCollector {
                 errors++;
                 android.util.Log.w(TAG, "组织人数未对齐：接口报告=" + expectedMemberCount + "，去重组织成员=" + rosterIds.size());
             }
-            for (JSONObject member : members.values()) if (!member.has("is_resigned")) errors++;
+            for (String uid : members.keySet()) {
+                if (members.get(uid).has("is_resigned")) continue;
+                if (rosterIds.contains(uid)) rosterStatusUnknown++;
+                else historicalStatusUnknown++;
+            }
+            errors += rosterStatusUnknown;
             // 祖先可能晚于子部门发现，最终按完整部门索引重新生成所有归属路径。
             dirtyMembers.addAll(rosterIds);
             flush();
@@ -670,11 +685,20 @@ final class OrganizationApiCollector {
             finished = true;
             String summary = "组织采集" + (errors == 0 ? "完成" : "部分完成") + "：部门=" + departmentNodes.size()
                     + "，部门页=" + departmentCount + "，当前组织成员=" + rosterIds.size() + "，档案成员=" + members.size()
-                    + "，旧档案合并=" + importedLegacy + "，详情跳过=" + skippedSmsProfiles + "，异常=" + errors;
+                    + "，旧档案合并=" + importedLegacy + "，详情跳过=" + skippedSmsProfiles
+                    + "，当前状态待核验=" + rosterStatusUnknown + "，历史状态待核验=" + historicalStatusUnknown
+                    + "，异常=" + errors + (legacyReplicaUnavailable ? "，桌面历史档案暂不可用" : "");
             android.util.Log.i(TAG, summary);
             com.chekayo.feishuantirecall.Diag.w(summary);
             android.util.Log.i(TAG, "资料字段非空计数（仅字段名）=" + fieldCounts.toString());
             if (activeRun == this) activeRun = null;
+        }
+
+        void recordFailure(String stage, Throwable error) {
+            errors++;
+            String message = stage + "失败" + (error == null ? "" : ": " + error.getClass().getSimpleName());
+            android.util.Log.w(TAG, message);
+            com.chekayo.feishuantirecall.Diag.w(message);
         }
 
         String departmentPath(String depId) {
@@ -724,6 +748,9 @@ final class OrganizationApiCollector {
                         .put("member_count", rosterIds.size()).put("archive_member_count", members.size())
                         .put("roster_member_ids", new JSONArray(rosterIds)).put("expected_member_count", expectedMemberCount)
                         .put("legacy_merged", importedLegacy).put("basic_requested", basicIndex).put("basic_verified", verifiedIds.size())
+                        .put("legacy_replica_unavailable", legacyReplicaUnavailable)
+                        .put("roster_status_unknown", rosterStatusUnknown).put("historical_status_unknown", historicalStatusUnknown)
+                        .put("command_failures", new JSONObject(commandFailures))
                         .put("profiles_cached", cachedProfiles)
                         .put("profiles_skipped_100055", skippedSmsProfiles).put("details_complete", done && errors == 0 && skippedSmsProfiles == 0)
                         .put("profiles_requested", profileIndex).put("profiles_total", profileIds.size())
@@ -757,6 +784,7 @@ final class OrganizationApiCollector {
                     .put("verified_ids", new JSONArray(verifiedIds)).put("basic_ids", new JSONArray(basicIds))
                     .put("local_legacy", localLegacy).put("remote_legacy", remoteLegacy).put("basic_index", basicIndex)
                     .put("basic_prepared", basicPrepared).put("basic_complete", basicComplete).put("legacy_merged", importedLegacy)
+                    .put("legacy_replica_unavailable", legacyReplicaUnavailable)
                     .put("profiles_cached", cachedProfiles)
                     .put("profiles_skipped_100055", skippedSmsProfiles)
                     .put("dirty_ids", new JSONArray(dirtyMembers))
@@ -805,6 +833,7 @@ final class OrganizationApiCollector {
             localLegacy = locals; remoteLegacy = remotes; basicIndex = state.getInt("basic_index");
             basicPrepared = state.optBoolean("basic_prepared"); basicComplete = state.optBoolean("basic_complete");
             importedLegacy = state.optInt("legacy_merged"); expectedMemberCount = state.optInt("expected_member_count", -1);
+            legacyReplicaUnavailable = state.optBoolean("legacy_replica_unavailable");
             cachedProfiles = state.optInt("profiles_cached");
             skippedSmsProfiles = state.optInt("profiles_skipped_100055");
             return true;
@@ -851,12 +880,13 @@ final class OrganizationApiCollector {
 
     private interface ResponseHandler { void onResponse(Object response); }
 
-    private static void send(final String commandName, final Object requestBuilder,
+    private static void send(final String commandName, final RequestBuilder requestBuilder,
                              final String responseName, final ResponseHandler responseHandler,
                              final Run run) throws Exception {
         if (!current(run.id)) return;
         final ClassLoader loader = run.loader;
-        final Object command = OrganizationApiCompat.constant(loader.loadClass(COMMAND_CLASS), commandName);
+        final SdkBinding sdk = OrganizationApiCompat.sdk(loader);
+        final Object command = sdk.command(commandName);
         final Class<?> responseClass = loader.loadClass(responseName);
         final OrganizationApiCompat.RequestGate gate = new OrganizationApiCompat.RequestGate();
         final Runnable failure = new Runnable() {
@@ -902,16 +932,16 @@ final class OrganizationApiCollector {
         final Runnable timeout = new Runnable() {
             @Override public void run() { if (gate.claim()) failure.run(); }
         };
-        final Object callback = proxy(loader.loadClass(CALLBACK), new InvocationHandler() {
+        final Object callback = proxy(sdk.callbackType(), new InvocationHandler() {
             @Override public Object invoke(Object proxy, Method method, final Object[] args) {
-                String name = method.getName();
-                if (!"onSuccess".equals(name) && !"onError".equals(name)) return defaultValue(method.getReturnType());
+                final boolean success = sdk.isSuccess(method);
+                if (!success && !sdk.isError(method)) return defaultValue(method.getReturnType());
                 if (!gate.claim()) return defaultValue(method.getReturnType());
                 handler.removeCallbacks(timeout);
                 handler.post(new Runnable() {
                     @Override public void run() {
                         if (!current(run.id)) return;
-                        if (!"onSuccess".equals(name) || args == null || args.length == 0
+                        if (!success || args == null || args.length == 0
                                 || !responseClass.isInstance(args[0])) {
                             if (args != null && args.length > 0) {
                                 try {
@@ -928,40 +958,15 @@ final class OrganizationApiCollector {
                 return defaultValue(method.getReturnType());
             }
         });
-        final Object parser = proxy(loader.loadClass(PARSER), new InvocationHandler() {
-            @Override public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-                if (!"parse".equals(method.getName()) || args == null || args.length != 1
-                        || !(args[0] instanceof byte[])) return defaultValue(method.getReturnType());
-                Object adapter = responseClass.getField("ADAPTER").get(null);
-                return adapter.getClass().getMethod("decode", byte[].class).invoke(adapter, args[0]);
-            }
-        });
-        Method sender = findSenderMethod(loader.loadClass(SENDER));
-        sender.setAccessible(true);
+        final Object parser = sdk.parser(responseClass);
         handler.postDelayed(timeout, REQUEST_TIMEOUT_MS);
         try {
             if (!current(run.id)) { gate.claim(); handler.removeCallbacks(timeout); return; }
-            sender.invoke(null, new Object[] {command, requestBuilder, callback, parser});
+            sdk.send(command, requestBuilder, callback, parser);
         } catch (Throwable error) {
             handler.removeCallbacks(timeout);
             if (gate.claim()) handler.post(failure);
         }
-    }
-
-    private static Method findSenderMethod(Class<?> senderClass) throws NoSuchMethodException {
-        Method hit = null;
-        for (Method method : senderClass.getDeclaredMethods()) {
-            if (!"asynSendRequestNonWrap".equals(method.getName()) || !Modifier.isStatic(method.getModifiers())) continue;
-            Class<?>[] p = method.getParameterTypes();
-            if (p.length == 4 && p[0].getName().endsWith(".Command")
-                    && p[1].getName().equals("com.squareup.wire.Message$Builder")
-                    && p[2].getName().equals(CALLBACK) && p[3].getName().equals(PARSER)) {
-                if (hit != null) throw new NoSuchMethodException("Ambiguous SDK sender");
-                hit = method;
-            }
-        }
-        if (hit == null) throw new NoSuchMethodException("SDK sender unavailable");
-        return hit;
     }
 
     private static Object proxy(Class<?> iface, InvocationHandler handler) {
@@ -977,21 +982,13 @@ final class OrganizationApiCollector {
         });
     }
 
-    private static void setEnum(Object builder, String method, String enumClass, String value) throws Exception {
+    private static void setEnum(RequestBuilder builder, String field, String enumClass, String value) throws Exception {
         Class<?> type = hostLoader.loadClass(enumClass);
-        set(builder, method, OrganizationApiCompat.constant(type, value));
+        builder.set(field, OrganizationApiCompat.constant(type, value));
     }
 
-    private static void setEnumIfPresent(Object builder, String method, String enumClass, String value) {
-        try { setEnum(builder, method, enumClass, value); } catch (Throwable ignored) { }
-    }
-
-    private static void setIfPresent(Object builder, String method, Object value) {
-        try { set(builder, method, value); } catch (Throwable ignored) { }
-    }
-
-    private static void set(Object builder, String methodName, Object value) throws Exception {
-        OrganizationApiCompat.setter(builder.getClass(), methodName, value).invoke(builder, value);
+    private static void setEnumIfPresent(RequestBuilder builder, String field, String enumClass, String value) {
+        try { setEnum(builder, field, enumClass, value); } catch (Throwable ignored) { }
     }
 
     private static String readSnapshot(File file) throws Exception {
