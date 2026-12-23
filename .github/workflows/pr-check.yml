@@ -57,7 +57,7 @@ jobs:
             /usr/local/lib/android/sdk/build-tools/34.0.0
             /usr/local/lib/android/sdk/platforms/android-34
             /usr/local/lib/android/sdk/ndk/27.2.12479018
-          key: sdk-bt34-plat34-ndk272
+          key: sdk-bt34-plat34-ndk272-v2
       - name: Install SDK components + NDK
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
