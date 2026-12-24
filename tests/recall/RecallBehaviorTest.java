@@ -264,7 +264,27 @@ public final class RecallBehaviorTest {
         }
     }
 
+    private static void testArchiveDateAcrossYears() {
+        java.util.TimeZone previous = java.util.TimeZone.getDefault();
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"));
+            check("2024-12-31 23:59:59".equals(DataViews.fmtDate(1735689599L)),
+                    "archived departure at end of year shows calendar year and seconds");
+            check("2025-01-01 00:00:01".equals(DataViews.fmtDate(1735689601L)),
+                    "archived departure after midnight shows next calendar year");
+        } finally {
+            java.util.TimeZone.setDefault(previous);
+        }
+        DiagLogSummary.Report summary = DiagLogSummary.parse("12-31 23:59:59 组织采集完成\n"
+                + "2025-01-01 00:00:01 组织采集完成\n");
+        check(summary.records == 2 && summary.groups == 1
+                        && "12-31 23:59:59".equals(summary.entries.get(0).firstTime)
+                        && "2025-01-01 00:00:01".equals(summary.entries.get(0).lastTime),
+                "diagnostics keep years in new timestamps and still read legacy lines");
+    }
+
     public static void main(String[] args) throws Throwable {
+        testArchiveDateAcrossYears();
         File markerDirectory = new File("build/recall-mark-test-" + System.nanoTime());
         try {
             RecallMessages.markerStore = newDiskStore(markerDirectory);
@@ -534,23 +554,24 @@ public final class RecallBehaviorTest {
 
         org.json.JSONObject homeBot = new org.json.JSONObject()
                 .put("is_home", true).put("is_resigned", false).put("chatter_type", 2);
-        check(DataViews.KIND_BOT.equals(DataViews.classifyProfile(homeBot)),
-                "home chatter_type=2 classified as bot");
+        check(ProfileBulk.isExcludedFromArchive(homeBot, "9000"),
+                "home chatter_type=2 excluded from archives");
 
         org.json.JSONObject extBot = new org.json.JSONObject()
                 .put("is_home", false).put("is_resigned", false).put("chatter_type", 2);
-        check(DataViews.KIND_BOT.equals(DataViews.classifyProfile(extBot)),
-                "cross-tenant/system chatter_type=2 classified as bot rather than external");
+        check(ProfileBulk.isExcludedFromArchive(extBot, "9000"),
+                "untagged-tenant chatter_type=2 excluded from archives");
 
         org.json.JSONObject resignedBot = new org.json.JSONObject()
                 .put("is_home", true).put("is_resigned", true).put("chatter_type", 2);
-        check(DataViews.KIND_BOT.equals(DataViews.classifyProfile(resignedBot)),
-                "resigned bot stays bot rather than resigned employee");
+        check(ProfileBulk.isExcludedFromArchive(resignedBot, "9000"),
+                "resigned bot excluded from archives");
 
         org.json.JSONObject extHuman = new org.json.JSONObject()
-                .put("is_home", false).put("is_resigned", false).put("chatter_type", 1);
-        check(DataViews.KIND_EXTERNAL.equals(DataViews.classifyProfile(extHuman)),
-                "external human classified as external");
+                .put("tenant_id", "9001").put("is_home", false).put("is_resigned", false).put("chatter_type", 1);
+        check(ProfileBulk.isExcludedFromArchive(extHuman, ""), "explicit external record excluded from legacy archive");
+        extHuman.remove("is_home");
+        check(ProfileBulk.isExcludedFromArchive(extHuman, "9000"), "tenant mismatch excluded from scoped archive");
 
         org.json.JSONObject resignedHuman = new org.json.JSONObject()
                 .put("is_home", true).put("is_resigned", true).put("chatter_type", 1);
@@ -564,7 +585,9 @@ public final class RecallBehaviorTest {
 
         org.json.JSONObject legacyEmpty = new org.json.JSONObject()
                 .put("is_home", true).put("is_resigned", false);
-        check(DataViews.KIND_BOT.equals(DataViews.classifyProfile(legacyEmpty)),
-                "legacy entry without chatter_type or fields falls back to bot");
+        check(!ProfileBulk.isExcludedFromArchive(legacyEmpty, "") && !ProfileBulk.hasColleagueEvidence(legacyEmpty),
+                "legacy entry without chatter_type or detail stays on disk and out of colleague views");
+        check(ProfileBulk.hasColleagueEvidence(humanNoV3) && ProfileBulk.hasColleagueEvidence(legacyEmpId),
+                "verified human and legacy records with work details remain visible");
     }
 }

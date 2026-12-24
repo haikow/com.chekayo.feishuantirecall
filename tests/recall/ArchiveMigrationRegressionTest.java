@@ -2,6 +2,8 @@ package com.chekayo.feishuantirecall;
 
 import android.content.Context;
 import android.content.ContextWrapper;
+import com.chekayo.larkresign.OrganizationApiCompat;
+import com.chekayo.larkresign.OrganizationApiCompat.RequestBuilder;
 import java.io.File;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -116,7 +118,7 @@ public final class ArchiveMigrationRegressionTest {
             // Execute immediate scope-ready migration with zero department traversal
             ArchiveScope scope = new ArchiveScope("com.ss.android.lark", account, tenant, 1L);
             int migrated = LegacyArchiveMigration.migrateScope(files, scope);
-            check(migrated == 5, "all 5 eligible own-account legacy records migrated immediately: got " + migrated);
+            check(migrated == 4, "all 4 eligible own-account legacy records migrated immediately: got " + migrated);
 
             File scopedProfilesFile = new File(scope.directory(files), "profiles.json");
             File scopedResignedFile = new File(scope.directory(files), "resigned_all.json");
@@ -137,9 +139,7 @@ public final class ArchiveMigrationRegressionTest {
             check(p109 != null && p109.optLong("legacy_imported_at", 0) > 0,
                     "minimal ID-only legacy record still stamped with legacy_imported_at");
 
-            JSONObject p102 = profiles.optJSONObject("102");
-            check(p102 != null && p102.optInt("chatter_type", 0) == 2 && !resigned.has("102"),
-                    "bot chatter_type preserved in profiles and excluded from resigned_all.json");
+            check(!profiles.has("102") && !resigned.has("102"), "bot excluded from legacy migration");
 
             JSONObject r103 = resigned.optJSONObject("103");
             JSONObject r104 = resigned.optJSONObject("104");
@@ -644,10 +644,14 @@ public final class ArchiveMigrationRegressionTest {
                     .put("5006", new JSONObject().put("id", "5006").put("name", "外部协作联系人")
                             .put("tenant_id", extTenant).put("company", "外部合作企业")
                             .put("is_home", false).put("is_resigned", true).put("chatter_type", 1))
+                    .put("5011", new JSONObject().put("id", "5011").put("name", "旧版通知账号")
+                            .put("tenant_id", prevTenant).put("is_home", true))
                     .toString(1));
             writeText(new File(prevAccDir, "resigned_latest.json"), new JSONArray()
                     .put(new JSONObject().put("id", "5007").put("name", "仅快照离职丁")
                             .put("tenant_id", prevTenant).put("update_time", 1703000000L).put("is_frozen", true))
+                    .put(new JSONObject().put("id", "5005").put("name", "通知机器人"))
+                    .put(new JSONObject().put("id", "5006").put("name", "外部协作联系人"))
                     .toString(1));
 
             // 3. Special legacy dirs seen on real installations: unknown & vc_static_cache
@@ -693,14 +697,16 @@ public final class ArchiveMigrationRegressionTest {
 
             String curProfilesBefore = Config.read(new File(currentScope.directory(hostFiles), "profiles.json"));
 
-            // A) Default SCOPE_ALL returns ALL historical + current resigned colleagues (excluding bot 5005)
-            // Expected resigned IDs: 5001, 5002, 5003, 5006, 5007, 5008, 5010, 6001 -> 8 unique people
+            // A) Default SCOPE_ALL returns 7 historical and current resigned colleagues.
             HistoricalArchiveScanner.ScopedData allData =
                     HistoricalArchiveScanner.load(hostFiles, currentScope, HistoricalArchiveScanner.SCOPE_ALL);
-            check(allData.resigned.length() == 8 && allData.totalResignedCount == 8,
-                    "SCOPE_ALL aggregates all 8 historical + current resigned colleagues: got " + allData.resigned.length());
-            check(!allData.resigned.has("5005"),
-                    "bot (chatter_type=2) excluded from aggregated resigned list");
+            check(allData.resigned.length() == 7 && allData.totalResignedCount == 7,
+                    "SCOPE_ALL aggregates 7 historical and current resigned colleagues: got " + allData.resigned.length());
+            check(!allData.resigned.has("5005") && !allData.profiles.has("5005")
+                            && !allData.resigned.has("5006") && !allData.profiles.has("5006"),
+                    "bot and external profiles cannot reappear through matching legacy resignation rows");
+            check(!allData.profiles.has("5011") && allData.profiles.has("5009") && allData.profiles.has("5004"),
+                    "unconfirmed legacy records are hidden without hiding confirmed or detailed historical colleagues");
             check(prevTenant.equals(allData.profiles.getJSONObject("5002").optString("tenant_id"))
                             && prevTenant.equals(allData.resigned.getJSONObject("5002").optString("tenant_id"))
                             && "member.a@example.test".equals(allData.profiles.getJSONObject("5002").optString("email"))
@@ -740,11 +746,23 @@ public final class ArchiveMigrationRegressionTest {
 
             HistoricalArchiveScanner.ScopedData otherData =
                     HistoricalArchiveScanner.load(hostFiles, currentScope, HistoricalArchiveScanner.SCOPE_OTHER_TENANTS);
-            check(otherData.resigned.length() == 3
+            check(otherData.resigned.length() == 2
                             && otherData.resigned.has("5001")
-                            && otherData.resigned.has("5006")
                             && otherData.resigned.has("5008"),
-                    "other_tenants bucket preserves external contacts and tenantless pre-1.8.2 records without loss");
+                    "other_tenants bucket preserves tenantless pre-1.8.2 colleagues");
+
+            File legacyProfilesFile = new File(prevAccDir, "profiles.json");
+            File legacyResignedFile = new File(prevAccDir, "resigned_latest.json");
+            long beforeBytes = legacyProfilesFile.length() + legacyResignedFile.length();
+            HistoricalArchiveScanner.compactStoredArchives(hostFiles);
+            JSONObject compacted = ArchiveScopeStore.read(legacyProfilesFile);
+            JSONArray compactedResigned = new JSONArray(Config.read(legacyResignedFile));
+            check(compacted.has("5002") && compacted.has("5004") && compacted.has("5011")
+                            && !compacted.has("5005") && !compacted.has("5006")
+                            && compactedResigned.length() == 1
+                            && "5007".equals(compactedResigned.getJSONObject(0).getString("id"))
+                            && legacyProfilesFile.length() + legacyResignedFile.length() < beforeBytes,
+                    "compaction shrinks on-disk archives, preserves colleagues and retains the legacy array format");
 
             // D) Cross-process sync to standalone desktop module app (ArchiveReplicaStore + DataMigration)
             writeText(new File(moduleFiles, "resign_tracker/resigned_all.json"), new JSONObject()
@@ -769,11 +787,11 @@ public final class ArchiveMigrationRegressionTest {
                     HistoricalArchiveScanner.load(moduleFiles, currentScope, HistoricalArchiveScanner.SCOPE_CURRENT);
             HistoricalArchiveScanner.ScopedData moduleLoggedOut =
                     HistoricalArchiveScanner.load(moduleFiles, null, HistoricalArchiveScanner.SCOPE_ALL);
-            check(moduleAll.resigned.length() == 9 && moduleAll.resigned.has("5099") && moduleAll.resigned.has("5003"),
-                    "standalone module app merges synced host history_snapshot + local legacy module replica (8 + 1 = 9)");
+            check(moduleAll.resigned.length() == 8 && moduleAll.resigned.has("5099") && moduleAll.resigned.has("5003"),
+                    "standalone module app merges synced host history with its local legacy replica");
             check(!moduleCur.resigned.has("5099") && !moduleCur.resigned.has("5003"),
                     "standalone module app SCOPE_CURRENT stays unpolluted by history_snapshot");
-            check(moduleLoggedOut.resigned.length() == 9 && moduleLoggedOut.currentResignedCount == -1,
+            check(moduleLoggedOut.resigned.length() == 8 && moduleLoggedOut.currentResignedCount == -1,
                     "standalone module app and customized Feishu without active Passport still display all historical records");
             check("120 人（当前账号 15 人）".equals(HistoricalArchiveScanner.formatCountSubtitle(120, 15))
                             && "15 人".equals(HistoricalArchiveScanner.formatCountSubtitle(15, 15))
@@ -1057,7 +1075,168 @@ public final class ArchiveMigrationRegressionTest {
         }
     }
 
+    public static final class RenamedRequest {
+        public final String user_id;
+        public final String chat_id;
+        public final boolean need_audit;
+        public final boolean other_flag;
+
+        RenamedRequest(String user, String chat, boolean audit, boolean flag) {
+            user_id = user;
+            chat_id = chat;
+            need_audit = audit;
+            other_flag = flag;
+        }
+
+        public RenamedBuilder newBuilder() { return new RenamedBuilder(); }
+    }
+
+    public static final class RenamedBuilder {
+        public String p;
+        public String q;
+        public boolean r;
+        public boolean s;
+
+        public RenamedRequest build() {
+            if (q == null) throw new IllegalStateException("Required field not set: user_id");
+            return new RenamedRequest(q, p, s, r);
+        }
+    }
+
+    public static final class NamedRequest {
+        public NamedBuilder newBuilder() { return new NamedBuilder(); }
+    }
+
+    public static final class NamedBuilder {
+        String assigned;
+        public NamedBuilder user_id(String value) { assigned = value; return this; }
+        public NamedRequest build() { return new NamedRequest(); }
+    }
+
+    static void obfuscatedSdkRequestBuilders() throws Exception {
+        ClassLoader loader = ArchiveMigrationRegressionTest.class.getClassLoader();
+        RequestBuilder modern = OrganizationApiCompat.newRequest(loader, RenamedRequest.class.getName());
+        modern.set("user_id", "7201");
+        modern.set("chat_id", "7202");
+        modern.set("need_audit", false);
+        modern.set("other_flag", true);
+        RenamedRequest row = ((RenamedBuilder) modern.sdkBuilder()).build();
+        check("7201".equals(row.user_id) && "7202".equals(row.chat_id),
+                "same-type obfuscated SDK fields are resolved by protocol field, independent of field order");
+        check(!row.need_audit && row.other_flag, "default-valued SDK fields can be matched without writing the wrong flag");
+        RequestBuilder next = OrganizationApiCompat.newRequest(loader, RenamedRequest.class.getName());
+        next.set("user_id", "1");
+        next.set("need_audit", true);
+        check("1".equals(((RenamedBuilder) next.sdkBuilder()).build().user_id)
+                        && ((RenamedBuilder) next.sdkBuilder()).build().need_audit,
+                "verified field cache works across fresh SDK builders");
+        RequestBuilder legacy = OrganizationApiCompat.newRequest(loader, NamedRequest.class.getName());
+        legacy.set("user_id", "7203");
+        check("7203".equals(((NamedBuilder) legacy.sdkBuilder()).assigned), "named SDK setters continue to work");
+    }
+
+    static void groupedProfilesUseDepartmentIdsAndDeduplicate() throws Exception {
+        File files = newTempDir("department-groups");
+        try {
+            ArchiveScope scope = new ArchiveScope("com.ss.android.lark", "70001", "90001", 1L);
+            ArchiveScopeStore.ensure(files, scope);
+            File bucket = scope.directory(files);
+            JSONObject nodes = new JSONObject()
+                    .put("10", new JSONObject().put("name", "总部").put("path", "总部"))
+                    .put("11", new JSONObject().put("name", "研发").put("parent_id", "10").put("path", "总部/研发"))
+                    .put("12", new JSONObject().put("name", "平台").put("parent_id", "11").put("path", "总部/研发/平台"))
+                    .put("13", new JSONObject().put("name", "平台").put("parent_id", "10").put("path", "总部/平台"));
+            writeText(new File(bucket, "organization_tree.json"),
+                    new JSONObject().put("member_count", 3).put("captured_at", 123L).put("departments", nodes).toString());
+            JSONObject profiles = new JSONObject()
+                    .put("1001", new JSONObject().put("name", "同名成员").put("company", "示例科技")
+                            .put("tenant_id", scope.tenant).put("chatter_type", 1)
+                            .put("department_ids", new JSONArray().put("13").put("12")))
+                    .put("name:旧缓存", new JSONObject().put("id", "1001").put("employee_id", "E01"))
+                    .put("1002", new JSONObject().put("name", "同名成员").put("company", "示例科技")
+                            .put("tenant_id", scope.tenant).put("chatter_type", 1).put("department", "总部/平台"))
+                    .put("1003", new JSONObject().put("name", "无部门成员").put("tenant_id", scope.tenant)
+                            .put("chatter_type", 1));
+            writeText(new File(bucket, "profiles.json"), profiles.toString());
+            HistoricalArchiveScanner.ScopedData view = HistoricalArchiveScanner.load(files, scope,
+                    HistoricalArchiveScanner.SCOPE_CURRENT);
+            check(view.profiles.length() == 3 && !view.profiles.has("name:旧缓存")
+                            && "E01".equals(view.profiles.getJSONObject("1001").optString("employee_id")),
+                    "an alias with a confirmed UID merges once without removing a different member with the same name");
+
+            ProfileDepartmentPaths grouping = new ProfileDepartmentPaths(view.departmentsByTenant);
+            List<ProfileDepartmentPaths.Segment> first = grouping.forProfile(view.profiles.getJSONObject("1001"));
+            List<ProfileDepartmentPaths.Segment> second = grouping.forProfile(view.profiles.getJSONObject("1002"));
+            List<ProfileDepartmentPaths.Segment> third = grouping.forProfile(view.profiles.getJSONObject("1003"));
+            check(first.size() == 4 && "id:12".equals(first.get(3).key),
+                    "a multi-department member is assigned once to the deepest department");
+            check(second.size() == 3 && "id:13".equals(second.get(2).key),
+                    "an old text path resolves to the correct department when two departments have the same name");
+            check("unassigned".equals(third.get(third.size() - 1).key),
+                    "members with no department remain visible in a separate group");
+            JSONObject historical = new JSONObject().put("tenant_id", scope.tenant)
+                    .put("department", "总部/平台");
+            List<ProfileDepartmentPaths.Segment> former = grouping.forResigned(
+                    view.profiles.getJSONObject("1001"), historical);
+            check("id:13".equals(former.get(former.size() - 1).key),
+                    "a departure with a historical department is grouped there even when a newer profile moved");
+            List<ProfileDepartmentPaths.Segment> standalone = grouping.forResigned(null, historical);
+            check("id:13".equals(standalone.get(standalone.size() - 1).key),
+                    "a resignation-only archive can be grouped without a member profile");
+        } finally {
+            deleteTree(files);
+        }
+    }
+
+    public interface RenamedSdkCallback {
+        void a(Object result);
+        void b(RenamedSdkError error);
+    }
+
+    public interface RenamedSdkParser {
+        Object c(byte[] value);
+    }
+
+    public static final class RenamedSdkError {
+        public int getErrorCode() { return 100055; }
+    }
+
+    public enum RenamedSdkCommand { READ }
+
+    public static final class RenamedSdkSender {
+        public static void a(RenamedSdkCommand command, NamedBuilder request,
+                             RenamedSdkCallback callback, RenamedSdkParser parser) { }
+    }
+
+    public static final class AmbiguousSdkSender {
+        public static void a(RenamedSdkCommand command, NamedBuilder request,
+                             RenamedSdkCallback callback, RenamedSdkParser parser) { }
+        public static void b(RenamedSdkCommand command, NamedBuilder request,
+                             RenamedSdkCallback callback, RenamedSdkParser parser) { }
+    }
+
+    static void dynamicSdkAndProfileRoutes() throws Exception {
+        OrganizationApiCompat.SdkBinding sdk = OrganizationApiCompat.resolveSdk(
+                RenamedSdkSender.class, RenamedSdkCommand.class, NamedBuilder.class);
+        check(sdk.callbackType() == RenamedSdkCallback.class
+                        && sdk.isSuccess(RenamedSdkCallback.class.getMethod("a", Object.class))
+                        && sdk.isError(RenamedSdkCallback.class.getMethod("b", RenamedSdkError.class)),
+                "SDK entry and callback roles are inferred from their signatures");
+        boolean ambiguous = false;
+        try {
+            OrganizationApiCompat.resolveSdk(AmbiguousSdkSender.class, RenamedSdkCommand.class, NamedBuilder.class);
+        } catch (NoSuchMethodException expected) { ambiguous = true; }
+        check(ambiguous, "ambiguous obfuscated SDK sender is refused");
+        check(ProfileActivityRoutes.version("com.example.profile.UserProfileActivityV12") == 12
+                        && ProfileActivityRoutes.version("com.example.profile.BotProfileActivityV4") == -1
+                        && ProfileActivityRoutes.version("com.example.chat.UserProfileActivityV4") == -1,
+                "profile route accepts new user-profile generations without selecting bot or unrelated pages");
+    }
+
     public static void main(String[] args) throws Throwable {
+        dynamicSdkAndProfileRoutes();
+        groupedProfilesUseDepartmentIdsAndDeduplicate();
+        obfuscatedSdkRequestBuilders();
         immediateScopeMigrationAndAccountDirFormats();
         tenantAndAccountIsolationAndCrossFileConflicts();
         idempotencyDerivedSelfHealAndCorruptedLegacyFile();
