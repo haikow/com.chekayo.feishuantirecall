@@ -61,6 +61,13 @@ final class AboutPage {
         addContributor(ctx, contributors, "HansYeoh", "飞书 8.x 适配与双 provider hook", "H");
         contributors.addView(Ui.dividerRow(ctx));
         addContributor(ctx, contributors, "a251231", "旧档案迁移与企业隔离修复、架构与 CI 门禁优化", "A");
+        contributors.addView(Ui.dividerRow(ctx));
+        contributors.addView(Ui.navRow(ctx, "在 GitHub 查看贡献者", null, Ui.ACCENT,
+                new View.OnClickListener() {
+                    @Override public void onClick(View view) {
+                        DataViews.openUrl(ctx, "https://github.com/haikow/com.chekayo.feishuantirecall/graphs/contributors");
+                    }
+                }));
         box.addView(contributors);
         box.addView(Ui.footer(ctx, "感谢所有参与适配、测试和反馈的贡献者"));
     }
@@ -70,9 +77,6 @@ final class AboutPage {
         LinearLayout row = new LinearLayout(ctx);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 10), Ui.dp(ctx, 12), Ui.dp(ctx, 10));
-        row.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
-            DataViews.openUrl(ctx, "https://github.com/" + user);
-        }});
         row.addView(ContributorAvatar.create(ctx, user, initial, 44));
         LinearLayout text = new LinearLayout(ctx); text.setOrientation(LinearLayout.VERTICAL);
         TextView name = new TextView(ctx); name.setText("@" + user); name.setTextSize(15);
