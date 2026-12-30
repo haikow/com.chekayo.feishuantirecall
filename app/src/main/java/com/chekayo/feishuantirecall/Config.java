@@ -2,7 +2,6 @@ package com.chekayo.feishuantirecall;
 
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -23,20 +22,13 @@ import android.os.Bundle;
  *   - 模块进程：  /data/data/com.chekayo.feishuantirecall/files/fucklark_cfg.json
  *   - 飞书进程：  /data/data/&lt;lark&gt;/files/fucklark_cfg.json
  *
- * 同步协议（防死循环/掉帧）：
- * 1. 仅用户改动（set/setStr/setDismissed）才 broadcast；
- * 2. 接收端只 apply，绝不回推（回推曾导致广播风暴）；
- * 3. apply 保留对端 updatedAt，不抬到 now（否则双方永远"我更新"）；
- * 4. 不向本包名广播；
- * 5. 飞书经 ContentProvider 合并单项改动，并定期拉取模块权威配置；
- * 6. 连续广播合并发送最新快照，不丢弃最后一次改动。
  */
 public class Config {
     public static final String ACTION_SYNC = "com.chekayo.feishuantirecall.CONFIG_SYNC";
     private static volatile Context appContext;
     private static volatile long updatedAt;
     public static volatile boolean antirecall = true;   // 防撤回
-    public static volatile boolean resign = true;       // 离职统计
+    public static volatile boolean resign = false;
     public static volatile boolean antiread = false;    // 防对方已读 (清空 UPDATE_MESSAGES_ME_READ 的 message_ids/fold_ids)
     public static volatile boolean diaglog = false;     // 诊断日志 (关=完全不写文件)
     public static volatile boolean keepkicked = false;  // 保留被踢群聊天记录
@@ -78,16 +70,6 @@ public class Config {
     private static final int MAX_KNOWN_HOSTS = 32;
     private static final Set<String> KNOWN_HOSTS = new LinkedHashSet<String>();
     private static File knownHostsLoadedFrom;
-
-    private static final String[] KNOWN_KEYS = {
-            "schema", "antirecall", "resign", "antiread", "diaglog", "keepkicked",
-            "leavenotify", "notifarchive", "dewatermark", "downloadunlock", "restrictunlock",
-            "pubdownload", "screenshotnoaudit", "forcescreenshot", "noauditall",
-            "pubdownloadSubdir", "updatebanner", "dismissedUpc", "showRecallHint",
-            "recallDisplayMode", "recallBorderColor", "recallHintText",
-            "blockaipeek", "blockrelatedknowledge", "messageTimeAlways",
-            "messageTimeFormatting", "messageTimePattern"
-    };
 
     private static android.os.Handler createMainHandler() {
         try { return new android.os.Handler(android.os.Looper.getMainLooper()); }
@@ -231,16 +213,42 @@ public class Config {
         } catch (Throwable t) { return "{}"; }
     }
 
-    private static boolean hasKnownConfigKey(JSONObject o) {
-        for (String key : KNOWN_KEYS) {
-            if (o.has(key)) return true;
+    private static JSONObject mergedSettings(JSONObject patch) throws Exception {
+        JSONObject current = new JSONObject(snapshot());
+        boolean changed = false;
+        Iterator<String> keys = patch.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if ("schema".equals(key) || "updatedAt".equals(key) || !current.has(key)) continue;
+            Object old = current.get(key);
+            Object value = patch.get(key);
+            if (!(old instanceof Boolean && value instanceof Boolean)
+                    && !(old instanceof String && value instanceof String)
+                    && !(old instanceof Number && value instanceof Number
+                    && ((Number) value).doubleValue() == ((Number) value).intValue())) {
+                throw new IllegalArgumentException("配置项类型无效：" + key);
+            }
+            current.put(key, value);
+            changed = true;
         }
-        return false;
+        if (!changed) throw new IllegalArgumentException("没有有效配置项");
+        current.put("updatedAt", Math.max(System.currentTimeMillis(), updatedAt + 1));
+        return current;
+    }
+
+    static synchronized void validateBackup(JSONObject settings) throws Exception {
+        JSONObject merged = mergedSettings(settings);
+        Iterator<String> keys = merged.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if (!"updatedAt".equals(key) && !"schema".equals(key) && !settings.has(key))
+                throw new IllegalArgumentException("备份缺少配置项：" + key);
+        }
     }
 
     private static void applyFields(JSONObject o) {
         antirecall = o.optBoolean("antirecall", true);
-        resign = o.optBoolean("resign", true);
+        resign = o.optBoolean("resign", false);
         antiread = o.optBoolean("antiread", false);
         diaglog = o.optBoolean("diaglog", false);
         keepkicked = o.optBoolean("keepkicked", false);
@@ -267,24 +275,16 @@ public class Config {
         messageTimePattern = sanitizeTimePattern(o.optString("messageTimePattern", MessageTimeFormat.DEFAULT));
     }
 
-    /**
-     * 校验并应用配置快照。保留对端 updatedAt，不抬到 now。
-     * @return true=已写入本地（incoming 更新或首次）；false=本地更新或解析失败，未覆盖。
-     */
-    public static synchronized boolean applySnapshot(String s) {
-        try {
-            if (s == null || s.isEmpty()) return false;
-            JSONObject o = new JSONObject(s);
-            if (o.length() == 0) return false;
-            long incoming = o.optLong("updatedAt", 0);
-            // 本地更新 → 不覆盖（接收端禁止回推，否则广播风暴）
-            if (incoming > 0 && incoming < updatedAt) return false;
-            if (incoming > 0) updatedAt = incoming;
-            applyFields(o);
-            save();
-            notifyHooks();
-            return true;
-        } catch (Throwable t) { return false; }
+    private static void persistSettings(JSONObject settings) throws Exception {
+        JSONObject previous = new JSONObject(snapshot());
+        updatedAt = settings.getLong("updatedAt");
+        applyFields(settings);
+        if (!save()) {
+            applyFields(previous);
+            updatedAt = previous.getLong("updatedAt");
+            throw new java.io.IOException("配置未保存");
+        }
+        notifyHooks();
     }
 
     /**
@@ -294,15 +294,9 @@ public class Config {
     public static synchronized boolean applyImportedSnapshot(String json) {
         try {
             if (json == null || json.trim().isEmpty()) return false;
-            JSONObject o = new JSONObject(json.trim());
-            if (o.length() == 0 || !hasKnownConfigKey(o)) return false;
-            long incoming = o.optLong("updatedAt", 0);
-            updatedAt = Math.max(System.currentTimeMillis(), Math.max(updatedAt, incoming) + 1);
-            applyFields(o);
-            clearPendingEdits();
-            save();
-            notifyHooks();
-            pushRestoredConfig(appContext);
+            JSONObject patch = new JSONObject(json.trim());
+            prepareEdit();
+            commitEdit(patch);
             return true;
         } catch (Throwable t) {
             return false;
@@ -310,63 +304,14 @@ public class Config {
     }
 
     /** 备份恢复后抬高修订并同步到模块/宿主进程，防止轮询用旧配置覆盖恢复结果。 */
-    static synchronized void syncAfterRestore(Context c) {
+    static synchronized void syncAfterRestore(Context c) throws Exception {
         if (c != null) setContext(c);
         updatedAt = Math.max(System.currentTimeMillis(), updatedAt + 1);
+        if (!save()) throw new java.io.IOException("配置修订未保存");
         clearPendingEdits();
-        save();
         notifyHooks();
-        pushRestoredConfig(c != null ? c : appContext);
-    }
-
-    /** Provider 侧接收宿主强制恢复推送（忽略旧时间戳并抬高权威修订）。 */
-    static synchronized boolean applyAuthorityRestore(String json) {
-        try {
-            if (json == null || json.trim().isEmpty()) return false;
-            JSONObject o = new JSONObject(json.trim());
-            if (o.length() == 0 || !hasKnownConfigKey(o)) return false;
-            long incoming = o.optLong("updatedAt", 0);
-            updatedAt = Math.max(System.currentTimeMillis(), Math.max(updatedAt, incoming) + 1);
-            applyFields(o);
-            save();
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    private static void pushRestoredConfig(Context c) {
-        if (c == null || MODULE_PKG.equals(c.getPackageName())) {
-            broadcast();
-            return;
-        }
-        String snap = snapshot();
-        try {
-            Bundle extras = new Bundle();
-            extras.putString("json", snap);
-            extras.putBoolean("force", true);
-            Bundle res = c.getContentResolver().call(ConfigProvider.URI, "put", null, extras);
-            if (res != null && res.getString("json") != null) {
-                acceptAuthority(res.getString("json"));
-                clearPendingEdits();
-                return;
-            }
-        } catch (Throwable t) {
-            android.util.Log.w("fucklark", "恢复配置推送 Provider 失败，回落待同步队列与广播", t);
-        }
-        // Provider 暂不可达时：把恢复后的全部字段放入待同步补丁，待重连时优先合并，不被旧权威覆盖。
-        try {
-            JSONObject o = new JSONObject(snap);
-            JSONObject pending = pendingEditsObj();
-            Iterator<String> keys = o.keys();
-            while (keys.hasNext()) {
-                String k = keys.next();
-                if ("schema".equals(k) || "updatedAt".equals(k)) continue;
-                pending.put(k, o.get(k));
-            }
-            persistPendingEdits();
-        } catch (Throwable ignored) {}
-        broadcast();
+        publishChanges(new JSONObject(snapshot()));
+        if (c != null && MODULE_PKG.equals(c.getPackageName())) sendTo(c, MODULE_PKG);
     }
 
     /** 本地 updatedAt（供同步协议判断谁更新）。 */
@@ -399,78 +344,37 @@ public class Config {
     }
 
     /** 修改单个布尔配置并立即持久化、广播同步。值未变则不写不广播。 */
-    public static synchronized void set(String key, boolean v) {
-        prepareEdit();
-        boolean changed = false;
-        if ("antirecall".equals(key)) { changed = antirecall != v; antirecall = v; }
-        else if ("resign".equals(key)) { changed = resign != v; resign = v; }
-        else if ("antiread".equals(key)) { changed = antiread != v; antiread = v; }
-        else if ("diaglog".equals(key)) { changed = diaglog != v; diaglog = v; }
-        else if ("keepkicked".equals(key)) { changed = keepkicked != v; keepkicked = v; }
-        else if ("leavenotify".equals(key)) { changed = leavenotify != v; leavenotify = v; }
-        else if ("notifarchive".equals(key)) { changed = notifarchive != v; notifarchive = v; }
-        else if ("dewatermark".equals(key)) { changed = dewatermark != v; dewatermark = v; }
-        else if ("downloadunlock".equals(key)) { changed = downloadunlock != v; downloadunlock = v; }
-        else if ("restrictunlock".equals(key)) { changed = restrictunlock != v; restrictunlock = v; }
-        else if ("pubdownload".equals(key)) { changed = pubdownload != v; pubdownload = v; }
-        else if ("screenshotnoaudit".equals(key)) { changed = screenshotnoaudit != v; screenshotnoaudit = v; }
-        else if ("forcescreenshot".equals(key)) { changed = forcescreenshot != v; forcescreenshot = v; }
-        else if ("noauditall".equals(key)) { changed = noauditall != v; noauditall = v; }
-        else if ("updatebanner".equals(key)) { changed = updatebanner != v; updatebanner = v; }
-        else if ("showRecallHint".equals(key)) { changed = showRecallHint != v; showRecallHint = v; }
-        else if ("blockaipeek".equals(key)) { changed = blockaipeek != v; blockaipeek = v; }
-        else if ("blockrelatedknowledge".equals(key)) { changed = blockrelatedknowledge != v; blockrelatedknowledge = v; }
-        else if ("messageTimeFormatting".equals(key)) { changed = messageTimeFormatting != v; messageTimeFormatting = v; }
-        else if ("messageTimeAlways".equals(key)) { changed = messageTimeAlways != v; messageTimeAlways = v; }
-        if (!changed) return;
-        commitEdit(key, Boolean.valueOf(v));
+    public static synchronized void set(String key, boolean value) {
+        if (!edit(key, value)) throw new IllegalStateException("开关未保存");
+    }
+
+    private static boolean edit(String key, Object value) {
+        try {
+            prepareEdit();
+            if (value.equals(new JSONObject(snapshot()).opt(key))) return true;
+            commitEdit(new JSONObject().put(key, value));
+            return true;
+        } catch (Exception failure) {
+            android.util.Log.w("FeishuKit", "配置未保存：" + key, failure);
+            return false;
+        }
     }
 
     public static synchronized void setDismissed(int vc) {
-        prepareEdit();
-        if (dismissedUpc == vc) return;
-        dismissedUpc = vc;
-        commitEdit("dismissedUpc", Integer.valueOf(vc));
+        edit("dismissedUpc", vc);
     }
 
     /** 更新两种撤回呈现模式，并复用现有配置 patch/广播同步协议。 */
-    public static synchronized void setRecallDisplayMode(int mode) {
-        prepareEdit();
-        int next = sanitizeRecallDisplayMode(mode);
-        if (recallDisplayMode == next) return;
-        recallDisplayMode = next;
-        commitEdit("recallDisplayMode", Integer.valueOf(next));
+    public static synchronized boolean setRecallDisplayMode(int mode) {
+        return edit("recallDisplayMode", sanitizeRecallDisplayMode(mode));
     }
 
     static int sanitizeRecallDisplayMode(int mode) {
         return mode == RECALL_MODE_HINT ? RECALL_MODE_HINT : RECALL_MODE_COLOR;
     }
 
-    // 字符串配置。子目录名与提示文案做基本清洗。
-    public static synchronized void setStr(String key, String v) {
-        prepareEdit();
-        if ("pubdownloadSubdir".equals(key)) {
-            String nv = sanitizeSubdir(v);
-            if (nv.equals(pubdownloadSubdir)) return;
-            pubdownloadSubdir = nv;
-        } else if ("recallHintText".equals(key)) {
-            String nv = sanitizeRecallHint(v);
-            if (nv.equals(recallHintText)) return;
-            recallHintText = nv;
-        } else if ("messageTimePattern".equals(key)) {
-            String nv = sanitizeTimePattern(v);
-            if (nv.equals(messageTimePattern)) return;
-            messageTimePattern = nv;
-        } else if ("recallBorderColor".equals(key)) {
-            String nv = sanitizeRecallBorderColor(v);
-            if (nv.equals(recallBorderColor)) return;
-            recallBorderColor = nv;
-        } else {
-            return;
-        }
-        commitEdit(key, "pubdownloadSubdir".equals(key) ? pubdownloadSubdir
-                : "messageTimePattern".equals(key) ? messageTimePattern
-                : "recallBorderColor".equals(key) ? recallBorderColor : recallHintText);
+    public static synchronized boolean setStr(String key, String value) {
+        return value != null && edit(key, value);
     }
 
     static String sanitizeRecallBorderColor(String value) {
@@ -491,8 +395,7 @@ public class Config {
         return s;
     }
 
-    /** 合并连续改动后发送最新快照，最后一次改动一定送出。 */
-    public static synchronized void broadcast() {
+    private static synchronized void broadcast() {
         if (MAIN == null || broadcastPending) return;
         broadcastPending = true;
         MAIN.postDelayed(new Runnable() {
@@ -500,31 +403,35 @@ public class Config {
                 synchronized (Config.class) { broadcastPending = false; }
                 Context c = appContext;
                 if (c == null) return;
-                String json = snapshot();
                 String self = c.getPackageName();
                 for (String pkg : knownHostPackages()) {
-                    if (!pkg.equals(self)) sendTo(c, pkg, json);
+                    if (!pkg.equals(self)) sendTo(c, pkg);
                 }
-                if (!MODULE_PKG.equals(self)) sendTo(c, MODULE_PKG, json);
             }
         }, 100);
     }
 
-    private static void sendTo(Context c, String pkg, String json) {
+    private static void sendTo(Context c, String pkg) {
         try {
             Intent i = new Intent(ACTION_SYNC);
             i.setPackage(pkg);
-            i.putExtra("json", json);
             c.sendBroadcast(i);
         } catch (Throwable ignored) {}
     }
 
-    /**
-     * 同步接收回调：应用对端快照。只 apply，不回推（回推曾导致模块卡顿/掉帧）。
-     * @return true=内存/磁盘已刷新。
-     */
-    public static boolean onSyncReceive(String json) {
-        return applySnapshot(json);
+    private static final java.util.concurrent.ScheduledExecutorService SYNC_WORKER =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+    private static final java.util.concurrent.atomic.AtomicBoolean syncQueued =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    static void requestSync() {
+        if (!syncQueued.compareAndSet(false, true)) return;
+        SYNC_WORKER.execute(new Runnable() {
+            @Override public void run() {
+                try { syncWithProvider(); }
+                finally { syncQueued.set(false); }
+            }
+        });
     }
 
     /** 打开面板时：读本地 + 与模块权威源对齐。不在此 broadcast（用户改开关才广播）。 */
@@ -538,10 +445,6 @@ public class Config {
         }
     }
 
-    /**
-     * 飞书进程：经 ContentProvider 与模块进程对齐（新者胜）。
-     * 模块进程：no-op（自己就是权威源）。
-     */
     public static synchronized void syncWithProvider() {
         Context c = appContext;
         if (c == null || MODULE_PKG.equals(c.getPackageName())) return;
@@ -580,56 +483,51 @@ public class Config {
         }
     }
 
-    private static void acceptAuthority(String json) {
-        // 模块 Provider 为权威源；迁移旧版副本时不能让飞书的文件时间覆盖桌面设置。
-        updatedAt = 0;
-        applySnapshot(json);
+    private static void acceptAuthority(String json) throws Exception {
+        persistSettings(new JSONObject(json));
     }
 
-    private static void prepareEdit() {
+    private static void prepareEdit() throws Exception {
         Context c = appContext;
         if (c == null) return;
         if (MODULE_PKG.equals(c.getPackageName())) load();
-        else syncWithProvider();
+        else loadPendingEdits();
     }
 
-    private static void commitEdit(String key, Object value) {
-        Context c = appContext;
-        if (c != null && !MODULE_PKG.equals(c.getPackageName())) {
-            try { pendingEditsObj().put(key, value); persistPendingEdits(); }
-            catch (Throwable t) { android.util.Log.w("fucklark", "待同步配置保存失败: " + t); }
-            syncWithProvider();
-            if (pendingEditsObj().length() == 0) return;
+    private static void commitEdit(JSONObject patch) throws Exception {
+        persistSettings(mergedSettings(patch));
+        publishChanges(patch);
+    }
+
+    private static void publishChanges(JSONObject patch) throws Exception {
+        Context context = appContext;
+        if (context == null || MODULE_PKG.equals(context.getPackageName())) {
+            broadcast();
+            return;
         }
-        updatedAt = Math.max(System.currentTimeMillis(), updatedAt + 1);
-        save();
-        notifyHooks();
-        // 离线的飞书编辑不广播整份陈旧快照；恢复连接后只合并用户改过的字段。
-        if (c == null || MODULE_PKG.equals(c.getPackageName())) broadcast();
+        JSONObject current = new JSONObject(snapshot());
+        JSONObject pending = pendingEditsObj();
+        Iterator<String> keys = patch.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if (!"updatedAt".equals(key) && !"schema".equals(key) && current.has(key))
+                pending.put(key, current.get(key));
+        }
+        try {
+            persistPendingEdits();
+        } catch (Exception failure) {
+            syncError = "设置已保存到本机，待同步更改未能写入磁盘";
+            android.util.Log.w("FeishuKit", syncError, failure);
+        }
+        requestSync();
     }
 
     /** Provider 内串行合并单项改动，避免两个进程的旧快照互相覆盖。 */
     static synchronized String applyPatch(String json) throws Exception {
         load();
-        JSONObject current = new JSONObject(snapshot());
-        JSONObject patch = new JSONObject(json);
-        Iterator<String> keys = patch.keys();
-        while (keys.hasNext()) {
-            String key = keys.next();
-            if ("updatedAt".equals(key) || "schema".equals(key) || !current.has(key)) continue;
-            Object old = current.get(key), value = patch.get(key);
-            if ((old instanceof Boolean && value instanceof Boolean)
-                    || (old instanceof Number && value instanceof Number)
-                    || (old instanceof String && value instanceof String)) current.put(key, value);
-        }
-        current.put("pubdownloadSubdir", sanitizeSubdir(current.optString("pubdownloadSubdir", "Lark")));
-        current.put("recallHintText", sanitizeRecallHint(current.optString("recallHintText", "撤回了一条消息")));
-        current.put("recallDisplayMode", sanitizeRecallDisplayMode(current.optInt("recallDisplayMode", RECALL_MODE_COLOR)));
-        current.put("recallBorderColor", sanitizeRecallBorderColor(current.optString("recallBorderColor", DEFAULT_RECALL_BORDER_COLOR)));
-        current.put("messageTimePattern", sanitizeTimePattern(current.optString("messageTimePattern", MessageTimeFormat.DEFAULT)));
-        current.put("updatedAt", Math.max(System.currentTimeMillis(), updatedAt + 1));
-        applySnapshot(current.toString());
+        persistSettings(mergedSettings(new JSONObject(json)));
         broadcast();
+        if (appContext != null) sendTo(appContext, MODULE_PKG);
         return snapshot();
     }
 
@@ -675,8 +573,7 @@ public class Config {
     static synchronized void startPolling() {
         if (polling || appContext == null || MODULE_PKG.equals(appContext.getPackageName())) return;
         polling = true;
-        java.util.concurrent.ScheduledExecutorService worker = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
-        worker.scheduleWithFixedDelay(new Runnable() {
+        SYNC_WORKER.scheduleWithFixedDelay(new Runnable() {
             @Override public void run() { syncWithProvider(); }
         }, 2, 10, java.util.concurrent.TimeUnit.SECONDS);
     }
@@ -696,43 +593,16 @@ public class Config {
         return s.trim();
     }
 
-    static synchronized void save() {
+    static synchronized boolean save() {
         try {
-            if (cfgFile == null) return;
-            JSONObject o = new JSONObject();
-            o.put("updatedAt", updatedAt);
-            o.put("antirecall", antirecall);
-            o.put("resign", resign);
-            o.put("antiread", antiread);
-            o.put("diaglog", diaglog);
-            o.put("keepkicked", keepkicked);
-            o.put("leavenotify", leavenotify);
-            o.put("notifarchive", notifarchive);
-            o.put("dewatermark", dewatermark);
-            o.put("downloadunlock", downloadunlock);
-            o.put("restrictunlock", restrictunlock);
-            o.put("pubdownload", pubdownload);
-            o.put("screenshotnoaudit", screenshotnoaudit);
-            o.put("forcescreenshot", forcescreenshot);
-            o.put("noauditall", noauditall);
-            o.put("pubdownloadSubdir", pubdownloadSubdir);
-            o.put("updatebanner", updatebanner);
-            o.put("dismissedUpc", dismissedUpc);
-            o.put("showRecallHint", showRecallHint);
-            o.put("recallDisplayMode", recallDisplayMode);
-            o.put("recallBorderColor", recallBorderColor);
-            o.put("recallHintText", recallHintText);
-            o.put("blockaipeek", blockaipeek);
-            o.put("blockrelatedknowledge", blockrelatedknowledge);
-            o.put("messageTimeAlways", messageTimeAlways);
-            o.put("messageTimeFormatting", messageTimeFormatting);
-            o.put("messageTimePattern", messageTimePattern);
-            File dir = cfgFile.getParentFile();
-            if (dir != null && !dir.isDirectory()) dir.mkdirs();   // 定制飞书 files 目录可能尚未创建
-            write(cfgFile, o.toString());
-        } catch (Throwable t) {
-            // 不再静默: 定制/白标飞书写盘失败时(路径/权限/沙箱), 打日志便于用户反馈定位「重启掉配置」。
-            try { android.util.Log.w("fucklark", "Config.save 失败 path=" + cfgFile + " err=" + t); } catch (Throwable ignored) {}
+            if (cfgFile == null) return false;
+            String data = snapshot();
+            if ("{}".equals(data)) return false;
+            write(cfgFile, data);
+            return true;
+        } catch (Exception failure) {
+            android.util.Log.w("FeishuKit", "配置写入失败", failure);
+            return false;
         }
     }
 
@@ -746,26 +616,7 @@ public class Config {
         } finally { is.close(); }
     }
 
-    static void write(File f, String s) throws Exception {
-        writeBytes(f, s.getBytes("UTF-8"));
-    }
-
-    static void writeBytes(File f, byte[] data) throws Exception {
-        File parent = f.getParentFile();
-        if (parent != null && !parent.isDirectory()) parent.mkdirs();
-        long pid = 0;
-        try { pid = android.os.Process.myPid(); } catch (Throwable ignored) {}
-        File temp = new File(parent, f.getName() + ".tmp." + pid + "." + Thread.currentThread().getId());
-        try {
-            FileOutputStream os = new FileOutputStream(temp);
-            try { os.write(data); os.flush(); os.getFD().sync(); }
-            finally { os.close(); }
-            if (!temp.renameTo(f)) {
-                if (!(f.exists() && f.delete() && temp.renameTo(f))) {
-                    throw new java.io.IOException("无法替换配置文件 " + f);
-                }
-            }
-            f.setReadable(true, false);
-        } finally { if (temp.exists()) temp.delete(); }
+    static void write(File file, String data) throws Exception {
+        AtomicFiles.write(file, data.getBytes("UTF-8"));
     }
 }

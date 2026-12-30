@@ -12,16 +12,18 @@ import android.widget.Toast;
 /** 定时拉取仅在宿主运行且档案总开关开启时执行，频率以整数分钟保存。 */
 final class ArchiveSettings {
     static void add(final Context context, LinearLayout parent) {
-        parent.addView(Ui.switchRow(context, "定时更新组织档案", "飞书运行时检查当前账号、企业的成员状态",
+        View schedule = Ui.switchRow(context, "定时更新组织档案",
+                Config.resign ? "仅在飞书运行时更新" : "请先在「功能」开启组织档案",
                 ArchiveRuntime.options(context).enabled, new Ui.OnToggle() {
-            public void on(boolean enabled) {
+            public void on(boolean enabled) throws Exception {
                 ArchiveOptions old = ArchiveRuntime.options(context);
-                try { ArchiveRuntime.saveOptions(context, new ArchiveOptions(enabled, old.minutes)); }
-                catch (Exception ignored) { Toast.makeText(context, "设置未同步，请重试", Toast.LENGTH_SHORT).show(); }
+                ArchiveRuntime.saveOptions(context, new ArchiveOptions(enabled, old.minutes));
             }
-        }));
+        });
+        Ui.setRowEnabled(schedule, Config.resign);
+        parent.addView(schedule);
         parent.addView(Ui.dividerRow(context));
-        final View row = Ui.navRow(context, "自动更新频率", ArchiveRuntime.options(context).minutes + " 分钟 · 默认 60 分钟",
+        final Ui.NavRow row = Ui.navRow(context, "自动更新频率", ArchiveRuntime.options(context).minutes + " 分钟 · 默认 60 分钟",
                 Ui.ACCENT, null);
         row.setOnClickListener(new View.OnClickListener() {
             public void onClick(View ignored) {
@@ -39,8 +41,8 @@ final class ArchiveSettings {
                         try {
                             int minutes = Integer.parseInt(input.getText().toString());
                             ArchiveRuntime.saveOptions(context, new ArchiveOptions(ArchiveRuntime.options(context).enabled, minutes));
-                            TextView subtitle = (TextView) ((android.view.ViewGroup) ((android.view.ViewGroup) row).getChildAt(0)).getChildAt(1);
-                            subtitle.setText(minutes + " 分钟 · 默认 60 分钟"); dialog.dismiss();
+                            row.subtitle.setText(minutes + " 分钟 · 默认 60 分钟");
+                            dialog.dismiss();
                         } catch (NumberFormatException invalid) { input.setError("请输入整数分钟"); }
                         catch (IllegalArgumentException invalid) { input.setError("请输入 1 至 10080 分钟"); }
                         catch (Exception unavailable) { input.setError("设置未同步，请重试"); }
@@ -48,12 +50,13 @@ final class ArchiveSettings {
                 });
             }
         });
+        Ui.setRowEnabled(row, Config.resign);
         parent.addView(row); parent.addView(Ui.dividerRow(context));
-        final View refreshRow = Ui.navRow(context, "立即刷新当前组织", AccountPaths.label(context), Ui.ACCENT,
+        final Ui.NavRow refreshRow = Ui.navRow(context, "立即刷新当前组织", AccountPaths.label(context), Ui.ACCENT,
                 new View.OnClickListener() {
                     public void onClick(View v) {
                         if (!Config.resign) {
-                            Toast.makeText(context, "请先在「核心」开启「离职同事统计」", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(context, "请先在「功能」开启「组织档案」", Toast.LENGTH_SHORT).show();
                             return;
                         }
                         if (ArchiveRuntime.current(context) == null) {
@@ -64,12 +67,11 @@ final class ArchiveSettings {
                         Toast.makeText(context, "已请求迁移旧档案并刷新当前组织", Toast.LENGTH_SHORT).show();
                     }
                 });
-        final TextView scopeSubtitle = (TextView) ((android.view.ViewGroup) ((android.view.ViewGroup) refreshRow).getChildAt(0)).getChildAt(1);
         final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
         final Runnable refreshScopeLabel = new Runnable() {
             public void run() {
                 if (!refreshRow.isAttachedToWindow()) return;
-                scopeSubtitle.setText(AccountPaths.label(context));
+                refreshRow.subtitle.setText(AccountPaths.label(context));
                 ui.postDelayed(this, 2000);
             }
         };

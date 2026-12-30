@@ -91,7 +91,7 @@ public class ConfigProvider extends ContentProvider {
             }
             if ("archiveOptionsSet".equals(method)) {
                 if (extras == null) throw new IllegalArgumentException();
-                ArchiveOptions.save(ctx.getFilesDir(), new ArchiveOptions(extras.getBoolean("enabled", true), extras.getInt("minutes", 60)));
+                ArchiveOptions.save(ctx.getFilesDir(), new ArchiveOptions(extras.getBoolean("enabled", false), extras.getInt("minutes", 60)));
                 Bundle b = new Bundle(); b.putBoolean("ok", true); return b;
             }
             if ("archiveLegacyCandidates".equals(method)) {
@@ -144,17 +144,6 @@ public class ConfigProvider extends ContentProvider {
             if ("patch".equals(method)) {
                 Bundle b = new Bundle();
                 b.putString("json", Config.applyPatch(extras != null && extras.getString("json") != null ? extras.getString("json") : arg));
-                return b;
-            }
-            if ("put".equals(method)) {
-                Config.load();
-                String json = extras != null ? extras.getString("json") : null;
-                boolean force = extras != null && extras.getBoolean("force", false);
-                if (force) Config.applyAuthorityRestore(json);
-                else Config.onSyncReceive(json);
-                Config.broadcast();
-                Bundle b = new Bundle();
-                b.putString("json", Config.snapshot());
                 return b;
             }
             // 流式提交：openFile 写完 staging 临时文件后，由 commitFile 校验、解压并原子落盘。

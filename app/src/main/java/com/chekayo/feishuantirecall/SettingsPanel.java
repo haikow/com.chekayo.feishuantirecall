@@ -5,7 +5,6 @@ import android.content.Context;
 import android.graphics.Color;
 import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -13,13 +12,42 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 /**
- * 统一设置面板：四页签（核心 / 记录 / 工具 / 关于），覆盖旧版全部功能。
  * 在飞书进程内经 FuckLarkSettings 弹出；在模块桌面入口经 LauncherActivity 全屏展示。
  * 视觉规范见 {@link Ui}。
  */
 final class SettingsPanel {
-    interface TabChangedListener {
-        void onTabChanged(int index);
+    static final class Tabs {
+        private static final String[] NAMES = { "功能", "记录", "设置" };
+        private final int[] offsets = new int[NAMES.length];
+        private final ScrollView[] pages = new ScrollView[NAMES.length];
+        private final long[] revisions = new long[NAMES.length];
+        private int selected;
+
+        void invalidate() {
+            remember();
+            java.util.Arrays.fill(pages, null);
+            visible = null;
+        }
+        private ScrollView visible;
+
+        Tabs(android.os.Bundle saved) {
+            if (saved == null) return;
+            selected = saved.getInt("active_tab", 0);
+            if (selected < 0 || selected >= NAMES.length) selected = 0;
+            int[] positions = saved.getIntArray("tab_offsets");
+            if (positions != null && positions.length == offsets.length)
+                System.arraycopy(positions, 0, offsets, 0, offsets.length);
+        }
+
+        void remember() {
+            if (visible != null) offsets[selected] = visible.getScrollY();
+        }
+
+        void save(android.os.Bundle out) {
+            remember();
+            out.putInt("active_tab", selected);
+            out.putIntArray("tab_offsets", offsets);
+        }
     }
 
     private SettingsPanel() { }
@@ -30,135 +58,114 @@ final class SettingsPanel {
         try { AccountPaths.bind(ctx, null); } catch (Throwable ignored) { }
         Config.loadAndAnnounce();
         final boolean tampered = readTampered();
-        final LinearLayout root = buildRoot(ctx, /*standalone=*/false, tampered, 0, null);
+        final LinearLayout root = buildRoot(ctx, false, tampered, new Tabs(null));
         root.setBackgroundColor(Color.TRANSPARENT);
         Ui.showDialog(new AlertDialog.Builder(ctx)
                 .setTitle("模块设置")
                 .setView(root)
                 .setPositiveButton("完成", null));
-        // 首次打开：仅静默查更新；赞赏改为工具页手动入口，不自动弹窗
         if (!DataViews.updateCheckedThisSession) {
             DataViews.updateCheckedThisSession = true;
             DataViews.checkUpdate(ctx, true);
         }
     }
 
-    /** 模块桌面入口：作为 Activity 内容的完整页面（非对话框）。 */
-    static View buildStandalonePage(Context ctx) {
-        return buildStandalonePage(ctx, 0, null);
-    }
-
-    /** 模块桌面入口（支持记住当前页签）。 */
-    static View buildStandalonePage(Context ctx, int initialTab, TabChangedListener listener) {
+    static View buildStandalonePage(Context ctx, Tabs state) {
         try { Config.setFilesDir(ctx.getFilesDir()); } catch (Throwable ignored) { }
         // 桌面进程探测不到飞书账号时保持 unknown，读档案会回落旧路径/模块副本
         try { AccountPaths.bind(ctx, null); } catch (Throwable ignored) { }
         Config.loadAndAnnounce();
-        return buildRoot(ctx, /*standalone=*/true, /*tampered=*/false, initialTab, listener);
+        return buildRoot(ctx, true, false, state);
     }
 
-    // ── 根布局：内容区（weight=1）+ 底部页签 ─────────────────────────
     private static LinearLayout buildRoot(final Context ctx, final boolean standalone,
-                                          final boolean tampered, int initialTab,
-                                          final TabChangedListener listener) {
+                                          final boolean tampered, final Tabs state) {
         final LinearLayout root = Ui.page(ctx);
         root.setPadding(0, 0, 0, 0);
 
-        // 桌面入口：浅色品牌头替代系统黑 ActionBar；飞书进程用 AlertDialog 标题即可
-        if (standalone) root.addView(buildHeader(ctx, true));
+        if (standalone) root.addView(buildHeader(ctx));
 
         final LinearLayout page = new LinearLayout(ctx);
         page.setOrientation(LinearLayout.VERTICAL);
         root.addView(page, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        final String[] names = { "核心", "记录", "工具", "关于" };
-        final int safeInitial = (initialTab >= 0 && initialTab < names.length) ? initialTab : 0;
-        final int[] currentTab = { safeInitial };
-        final TextView[] tabs = new TextView[names.length];
+        final TextView[] tabs = new TextView[Tabs.NAMES.length];
         LinearLayout bar = new LinearLayout(ctx);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setBackground(Ui.glass(ctx, 24, true));
-        bar.setElevation(Ui.dp(ctx, 5));
-        bar.setPadding(0, Ui.dp(ctx, 2), 0, Ui.dp(ctx, 2));
+        bar.setBackgroundColor(Ui.cardBg(ctx));
 
-        final Runnable refreshCurrentTab = new Runnable() {
+        final Runnable refresh = new Runnable() {
             @Override public void run() {
-                switchTab(ctx, page, currentTab[0], standalone, tampered, tabs, this);
+                state.remember();
+                state.pages[state.selected] = null;
+                switchTab(ctx, page, standalone, tampered, tabs, state, this);
             }
         };
 
-        for (int i = 0; i < names.length; i++) {
-            final int index = i;
+        for (int index = 0; index < tabs.length; index++) {
+            final int target = index;
             TextView tab = new TextView(ctx);
-            tabs[i] = tab;
-            tab.setText(names[i]);
+            tabs[index] = tab;
+            tab.setText(Tabs.NAMES[index]);
             tab.setGravity(Gravity.CENTER);
-            tab.setTextSize(14);
-            tab.setPadding(0, Ui.dp(ctx, 12), 0, Ui.dp(ctx, 12));
+            tab.setTextSize(15);
+            tab.setMinimumHeight(Ui.dp(ctx, 56));
+            tab.setFocusable(true);
             bar.addView(tab, new LinearLayout.LayoutParams(0, -2, 1f));
             tab.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    currentTab[0] = index;
-                    if (listener != null) listener.onTabChanged(index);
-                    switchTab(ctx, page, index, standalone, tampered, tabs, refreshCurrentTab);
+                @Override public void onClick(View view) {
+                    if (state.selected == target) return;
+                    state.remember();
+                    state.selected = target;
+                    switchTab(ctx, page, standalone, tampered, tabs, state, refresh);
                 }
             });
         }
-        // 把 bar 放在 root 末尾（weight 内容之上）
-        LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(-1, -2);
-        barParams.setMargins(Ui.dp(ctx, 12), Ui.dp(ctx, 8), Ui.dp(ctx, 12), Ui.dp(ctx, 12));
-        root.addView(bar, barParams);
-
-        switchTab(ctx, page, safeInitial, standalone, tampered, tabs, refreshCurrentTab);
+        root.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        switchTab(ctx, page, standalone, tampered, tabs, state, refresh);
         return root;
     }
 
-    private static void switchTab(Context ctx, LinearLayout page, int index,
-                                  boolean standalone, boolean tampered, TextView[] tabs,
-                                  Runnable onRefresh) {
+    private static void switchTab(Context ctx, LinearLayout page, boolean standalone, boolean tampered,
+                                  TextView[] tabs, Tabs state, Runnable onRefresh) {
+        final int index = state.selected;
+        ScrollView cached = state.pages[index];
+        if (cached == null || index == 1 || state.revisions[index] != Config.updatedAt()) {
+            cached = new ScrollView(ctx);
+            cached.setFillViewport(true);
+            LinearLayout box = new LinearLayout(ctx);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(Ui.dp(ctx, 16), Ui.dp(ctx, 4), Ui.dp(ctx, 16), Ui.dp(ctx, 16));
+            if (index == 0) buildCore(ctx, box, tampered);
+            else if (index == 1) buildRecords(ctx, box, standalone);
+            else buildSettings(ctx, box, tampered, onRefresh);
+            cached.addView(box);
+            state.pages[index] = cached;
+            state.revisions[index] = Config.updatedAt();
+        }
+        final ScrollView scroll = cached;
         page.removeAllViews();
-        ScrollView sv = new ScrollView(ctx);
-        sv.setFillViewport(true);
-        LinearLayout box = new LinearLayout(ctx);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 4), Ui.dp(ctx, 12), Ui.dp(ctx, 8));
-        if (index == 0) buildCore(ctx, box, standalone, tampered);
-        else if (index == 1) buildRecords(ctx, box, standalone);
-        else if (index == 2) buildTools(ctx, box, standalone, tampered, onRefresh);
-        else buildAbout(ctx, box, tampered);
-        sv.addView(box);
-        page.addView(sv, new LinearLayout.LayoutParams(-1, -1));
-        for (int j = 0; j < tabs.length; j++) {
-            tabs[j].setBackground(j == index ? Ui.glass(ctx, 20, true) : null);
-            tabs[j].setTextColor(j == index ? Ui.ACCENT : Ui.subColor(ctx));
-            tabs[j].setTypeface(null, j == index
+        page.addView(scroll, new LinearLayout.LayoutParams(-1, -1));
+        state.visible = scroll;
+        final int offset = state.offsets[index];
+        if (offset > 0) scroll.post(new Runnable() {
+            @Override public void run() { scroll.scrollTo(0, offset); }
+        });
+        for (int position = 0; position < tabs.length; position++) {
+            boolean selected = position == index;
+            tabs[position].setSelected(selected);
+            tabs[position].setTextColor(selected ? Ui.accent(ctx) : Ui.subColor(ctx));
+            tabs[position].setTypeface(null, selected
                     ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
         }
     }
 
-    private static TextView rowTitle(View row) {
-        if (!(row instanceof ViewGroup)) return null;
-        View first = ((ViewGroup) row).getChildAt(0);
-        if (!(first instanceof ViewGroup) || ((ViewGroup) first).getChildCount() < 1) return null;
-        View tv = ((ViewGroup) first).getChildAt(0);
-        return tv instanceof TextView ? (TextView) tv : null;
-    }
-
-    private static TextView rowSubtitle(View row) {
-        if (!(row instanceof ViewGroup)) return null;
-        View first = ((ViewGroup) row).getChildAt(0);
-        if (!(first instanceof ViewGroup) || ((ViewGroup) first).getChildCount() < 2) return null;
-        View tv = ((ViewGroup) first).getChildAt(1);
-        return tv instanceof TextView ? (TextView) tv : null;
-    }
-
-    // ── 核心页 ──────────────────────────────────────────────────────
-    private static void buildCore(final Context ctx, LinearLayout box, boolean standalone, boolean tampered) {
+    private static void buildCore(final Context ctx, LinearLayout box, boolean tampered) {
         if (tampered) {
             TextView warn = new TextView(ctx);
             warn.setText("ℹ 当前为非官方签名构建（自编译或重打包），核心功能仍可正常使用，赞赏入口已隐藏。如需官方版本请从 GitHub Release 下载。");
             warn.setTextSize(13);
-            warn.setTextColor(Ui.WARNING);
+            warn.setTextColor(Ui.titleColor(ctx));
             int p = Ui.dp(ctx, 14);
             warn.setPadding(p, p, p, p);
             LinearLayout card = Ui.card(ctx);
@@ -195,7 +202,7 @@ final class SettingsPanel {
                 Config.recallDisplayMode == Config.RECALL_MODE_HINT ? "保留原文，仅显示撤回提示" : "保留原文并用气泡颜色标识",
                 Ui.ACCENT, new View.OnClickListener() {
             @Override public void onClick(View v) {
-                showRecallDisplayMode(ctx, (LinearLayout) v, syncRecallHolder[0]);
+                showRecallDisplayMode(ctx, (Ui.NavRow) v, syncRecallHolder[0]);
             }
         });
         c1.addView(recallModeRow);
@@ -203,12 +210,12 @@ final class SettingsPanel {
         final View recallColorRow = recallBorderColorRow(ctx);
         c1.addView(recallColorRow);
         c1.addView(Ui.dividerRow(ctx));
-        final View recallHintTextRow = Ui.navRow(ctx,
+        final Ui.NavRow recallHintTextRow = Ui.navRow(ctx,
                 Config.recallDisplayMode == Config.RECALL_MODE_COLOR
-                        ? "兜底撤回提示文案（未保留原文时）" : "撤回提示文案",
+                        ? "原文不可用时的提示" : "撤回提示文案",
                 "当前：" + Config.recallHintText, Ui.ACCENT, null);
-        final TextView recallHintTextTitle = rowTitle(recallHintTextRow);
-        final TextView recallHintTextSub = rowSubtitle(recallHintTextRow);
+        final TextView recallHintTextTitle = recallHintTextRow.title;
+        final TextView recallHintTextSub = recallHintTextRow.subtitle;
         recallHintTextRow.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 showRecallHintTextEditor(ctx, recallHintTextSub);
@@ -228,7 +235,7 @@ final class SettingsPanel {
                 Ui.setRowEnabled(recallHintTextRow, hintOn);
                 if (recallHintTextTitle != null) {
                     recallHintTextTitle.setText(Config.recallDisplayMode == Config.RECALL_MODE_COLOR
-                            ? "兜底撤回提示文案（未保留原文时）" : "撤回提示文案");
+                            ? "原文不可用时的提示" : "撤回提示文案");
                 }
             }
         };
@@ -247,7 +254,7 @@ final class SettingsPanel {
         }));
         c1.addView(Ui.dividerRow(ctx));
         c1.addView(Ui.switchRow(ctx, "屏蔽消息速览",
-                "隐藏会话里 AI 总结的「消息速览」浮层（整条含边框）。",
+                "隐藏会话顶部的 AI 摘要",
                 Config.blockaipeek, new Ui.OnToggle() {
             @Override public void on(boolean b) { Config.set("blockaipeek", b); }
         }));
@@ -272,8 +279,8 @@ final class SettingsPanel {
             }
         }));
         c1.addView(Ui.dividerRow(ctx));
-        final View timeFormatRow = Ui.navRow(ctx, "消息时间格式", Config.messageTimePattern, Ui.ACCENT, null);
-        final TextView timeFormatSub = rowSubtitle(timeFormatRow);
+        final Ui.NavRow timeFormatRow = Ui.navRow(ctx, "消息时间格式", Config.messageTimePattern, Ui.ACCENT, null);
+        final TextView timeFormatSub = timeFormatRow.subtitle;
         timeFormatRow.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showMessageTimeFormat(ctx, timeFormatSub); }
         });
@@ -313,7 +320,7 @@ final class SettingsPanel {
             }
         }));
         c3.addView(Ui.dividerRow(ctx));
-        c3.addView(Ui.switchRow(ctx, "退群 / 被移出提醒", "别人退群或被移出时 Toast + 持久记录",
+        c3.addView(Ui.switchRow(ctx, "退群 / 被移出提醒", "有成员退出时提醒并记录",
                 Config.leavenotify, new Ui.OnToggle() {
             @Override public void on(boolean b) {
                 Config.set("leavenotify", b);
@@ -325,48 +332,16 @@ final class SettingsPanel {
         // ── 同事 / 组织 ──
         box.addView(Ui.section(ctx, "同事与组织"));
         LinearLayout c4 = Ui.card(ctx);
-        c4.addView(Ui.switchRow(ctx, "离职同事统计", "累计归档名单；同步组织成员状态与资料",
+        c4.addView(Ui.switchRow(ctx, "组织档案", "在本机保存成员资料和离职记录，仅在获授权时开启",
                 Config.resign, new Ui.OnToggle() {
             @Override public void on(boolean b) { Config.set("resign", b); }
         }));
-        c4.addView(Ui.dividerRow(ctx));
-
-        c4.addView(Ui.navRow(ctx, "刷新组织与成员档案",
-                "立即通过飞书通讯录接口分页读取；不依赖组织页控件或无障碍点击",
-                Ui.ACCENT, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                try {
-                    if (!Config.resign) {
-                        Toast.makeText(ctx, "请先开启「离职同事统计」", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    if (ArchiveRuntime.current(ctx) == null) {
-                        Toast.makeText(ctx, "当前账号或企业尚未确认，请先登录并重启飞书", Toast.LENGTH_LONG).show();
-                        return;
-                    }
-                    ArchiveSync.requestRefresh(ctx);
-                    Toast.makeText(ctx, "已请求迁移旧档案并刷新组织与成员档案", Toast.LENGTH_SHORT).show();
-                } catch (Throwable t) {
-                    Toast.makeText(ctx, "刷新请求失败: " + t, Toast.LENGTH_LONG).show();
-                }
-            }
-        }));
         box.addView(c4);
+    }
 
-        // ── 诊断 ──
-        box.addView(Ui.section(ctx, "诊断"));
-        LinearLayout c5 = Ui.card(ctx);
-        c5.addView(Ui.switchRow(ctx, "诊断日志", "排查「防撤回不生效」用；关＝完全不写文件",
-                Config.diaglog, new Ui.OnToggle() {
-            @Override public void on(boolean b) {
-                Config.set("diaglog", b);
-                try { AntiRecall.nativeSetDiag(b); } catch (Throwable ignored) { }
-            }
-        }));
-        box.addView(c5);
-
-        box.addView(Ui.footer(ctx, "FeishuKit  v" + DataViews.moduleVersion()
-                + (standalone ? "  ·  模块桌面入口" : "")));
+    private static boolean saved(Context context, boolean success) {
+        if (!success) Toast.makeText(context, "设置未保存，请重试", Toast.LENGTH_SHORT).show();
+        return success;
     }
 
     private static void showMessageTimeFormat(final Context ctx, final TextView subtitleView) {
@@ -415,7 +390,7 @@ final class SettingsPanel {
             @Override public void onClick(View v) {
                 String pattern = input.getText().toString().trim();
                 if (!MessageTimeFormat.valid(pattern)) { input.setError("时间格式无效"); return; }
-                Config.setStr("messageTimePattern", pattern);
+                if (!saved(ctx, Config.setStr("messageTimePattern", pattern))) return;
                 if (subtitleView != null) subtitleView.setText(Config.messageTimePattern);
                 dialog.dismiss();
             }
@@ -478,14 +453,12 @@ final class SettingsPanel {
         box.addView(Ui.footer(ctx, "记录仅存本地，不上传"));
     }
 
-    // ── 工具页 ──────────────────────────────────────────────────────
-    private static void buildTools(final Context ctx, LinearLayout box,
-                                   final boolean standalone, final boolean tampered,
-                                   final Runnable onRefresh) {
+    private static void buildSettings(final Context ctx, LinearLayout box, final boolean tampered,
+                                      final Runnable onRefresh) {
         // 数据迁移
         box.addView(Ui.section(ctx, "数据"));
         LinearLayout c1 = Ui.card(ctx);
-        c1.addView(Ui.navRow(ctx, "导出模块备份", "配置 + 档案打包为 zip", Ui.SUCCESS,
+        c1.addView(Ui.navRow(ctx, "导出模块备份", "ZIP 含配置与本地记录，未加密，请妥善保存", Ui.SUCCESS,
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try { DataMigration.chooseExport(ctx); }
@@ -509,7 +482,7 @@ final class SettingsPanel {
             }
         }));
         c1.addView(Ui.dividerRow(ctx));
-        c1.addView(Ui.navRow(ctx, "复制配置 JSON", "导出当前开关到剪贴板", Ui.ACCENT,
+        c1.addView(Ui.navRow(ctx, "复制配置", "复制到剪贴板", Ui.ACCENT,
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try {
@@ -523,7 +496,7 @@ final class SettingsPanel {
             }
         }));
         c1.addView(Ui.dividerRow(ctx));
-        c1.addView(Ui.navRow(ctx, "从剪贴板导入配置", "粘贴 JSON 恢复开关", Ui.ACCENT,
+        c1.addView(Ui.navRow(ctx, "从剪贴板导入配置", "仅修改剪贴板中包含的选项", Ui.ACCENT,
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try {
@@ -539,7 +512,7 @@ final class SettingsPanel {
                         Toast.makeText(ctx, "配置已导入", Toast.LENGTH_SHORT).show();
                         if (onRefresh != null) onRefresh.run();
                     } else {
-                        Toast.makeText(ctx, "导入失败：剪贴板无有效 JSON", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(ctx, "未导入，请检查配置内容和存储空间", Toast.LENGTH_SHORT).show();
                     }
                 } catch (Throwable t) {
                     Toast.makeText(ctx, "导入失败：剪贴板无有效 JSON", Toast.LENGTH_SHORT).show();
@@ -551,7 +524,7 @@ final class SettingsPanel {
         // 系统
         box.addView(Ui.section(ctx, "系统"));
         LinearLayout c2 = Ui.card(ctx);
-        c2.addView(Ui.navRow(ctx, "版本与配置同步", "查看已安装版本、飞书加载版本及同步状态", Ui.ACCENT,
+        c2.addView(Ui.navRow(ctx, "运行状态", "版本与配置同步", Ui.ACCENT,
                 new View.OnClickListener() {
             @Override public void onClick(View v) { RuntimeStatus.show(ctx); }
         }));
@@ -561,41 +534,31 @@ final class SettingsPanel {
             @Override public void onClick(View v) { DataViews.checkUpdate(ctx, false); }
         }));
         c2.addView(Ui.dividerRow(ctx));
-        c2.addView(Ui.navRow(ctx, "查看诊断日志", "复制后可发给作者排查", Ui.ACCENT,
+        c2.addView(Ui.switchRow(ctx, "诊断日志", "记录运行信息，便于排查问题", Config.diaglog,
+                new Ui.OnToggle() {
+            @Override public void on(boolean enabled) {
+                Config.set("diaglog", enabled);
+            }
+        }));
+        c2.addView(Ui.dividerRow(ctx));
+        c2.addView(Ui.navRow(ctx, "查看诊断日志", "分享前请检查个人信息", Ui.ACCENT,
                 new View.OnClickListener() {
             @Override public void onClick(View v) { DataViews.showDiagLog(ctx); }
         }));
-        if (standalone && ctx instanceof android.app.Activity) {
-            c2.addView(Ui.dividerRow(ctx));
-            c2.addView(Ui.navRow(ctx, "隐藏桌面图标", "隐藏后可在系统设置的应用列表中恢复",
-                    Ui.muteColor(ctx), new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    Ui.showDialog(new AlertDialog.Builder(ctx)
-                            .setTitle("隐藏桌面图标")
-                            .setMessage("隐藏后桌面不再显示图标；LSPosed 模块详情里的「启动/设置」也会一并失效。\n\n需要恢复时：系统设置 → 应用 → FeishuKit → 启用，或在应用详情里手动启用主入口。")
-                            .setNegativeButton("取消", null)
-                            .setPositiveButton("隐藏", new android.content.DialogInterface.OnClickListener() {
-                                @Override public void onClick(android.content.DialogInterface d, int w) {
-                                    try {
-                                        android.content.pm.PackageManager pm = ctx.getPackageManager();
-                                        pm.setComponentEnabledSetting(
-                                                new android.content.ComponentName(ctx, LauncherActivity.class),
-                                                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                                                android.content.pm.PackageManager.DONT_KILL_APP);
-                                        Toast.makeText(ctx, "图标已隐藏", Toast.LENGTH_SHORT).show();
-                                    } catch (Throwable t) {
-                                        Toast.makeText(ctx, "操作失败: " + t, Toast.LENGTH_SHORT).show();
-                                    }
-                                }
-                            }));
-                }
-            }));
-        }
+        c2.addView(Ui.dividerRow(ctx));
+        c2.addView(Ui.navRow(ctx, "关于 FeishuKit", null, Ui.ACCENT, new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                LinearLayout content = Ui.page(ctx);
+                buildAbout(ctx, content, tampered);
+                ScrollView scroll = new ScrollView(ctx);
+                scroll.addView(content);
+                Ui.showDialog(new AlertDialog.Builder(ctx).setView(scroll).setPositiveButton("关闭", null));
+            }
+        }));
         box.addView(c2);
     }
 
     private static void buildAbout(final Context ctx, LinearLayout box, boolean tampered) {
-        box.addView(Ui.section(ctx, "FeishuKit"));
         LinearLayout intro = Ui.card(ctx);
         intro.setPadding(Ui.dp(ctx, 16), Ui.dp(ctx, 16), Ui.dp(ctx, 16), Ui.dp(ctx, 16));
         TextView title = new TextView(ctx);
@@ -716,8 +679,8 @@ final class SettingsPanel {
             }
         }));
         c3.addView(Ui.dividerRow(ctx));
-        final View sub = Ui.navRow(ctx, "保存子目录", subdirDisplay(), Ui.ACCENT, null);
-        final TextView subSubtitle = rowSubtitle(sub);
+        final Ui.NavRow sub = Ui.navRow(ctx, "保存子目录", subdirDisplay(), Ui.ACCENT, null);
+        final TextView subSubtitle = sub.subtitle;
         sub.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 final EditText et = new EditText(ctx);
@@ -732,7 +695,7 @@ final class SettingsPanel {
                         .setView(et)
                         .setPositiveButton("确定", new android.content.DialogInterface.OnClickListener() {
                             @Override public void onClick(android.content.DialogInterface d, int w) {
-                                Config.setStr("pubdownloadSubdir", et.getText().toString());
+                                if (!saved(ctx, Config.setStr("pubdownloadSubdir", et.getText().toString()))) return;
                                 if (subSubtitle != null) subSubtitle.setText(subdirDisplay());
                                 Toast.makeText(ctx, "已设为 " + subdirDisplay(), Toast.LENGTH_SHORT).show();
                             }
@@ -766,9 +729,9 @@ final class SettingsPanel {
     private static final String[] RECALL_COLORS = {"#E5484D", "#3B82F6", "#2CA36B", "#E88732", "#8A9199"};
 
     private static View recallBorderColorRow(final Context ctx) {
-        final LinearLayout row = (LinearLayout) Ui.navRow(ctx, "撤回边框颜色", "当前：" + recallColorName(),
+        final Ui.NavRow row = Ui.navRow(ctx, "撤回边框颜色", "当前：" + recallColorName(),
                 Ui.ACCENT, null);
-        final TextView subtitle = rowSubtitle(row);
+        final TextView subtitle = row.subtitle;
         final View swatch = new View(ctx);
         LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(Ui.dp(ctx, 18), Ui.dp(ctx, 18));
         size.rightMargin = Ui.dp(ctx, 12);
@@ -782,15 +745,15 @@ final class SettingsPanel {
         return row;
     }
 
-    private static void showRecallDisplayMode(final Context ctx, final LinearLayout row,
+    private static void showRecallDisplayMode(final Context ctx, final Ui.NavRow row,
                                               final Runnable onChanged) {
         final String[] labels = {"仅撤回提示", "消息颜色标识"};
         int checked = Config.recallDisplayMode == Config.RECALL_MODE_HINT ? 0 : 1;
         Ui.showDialog(new AlertDialog.Builder(ctx).setTitle("撤回显示模式")
                 .setSingleChoiceItems(labels, checked, new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface dialog, int which) {
-                        Config.setRecallDisplayMode(which == 0 ? Config.RECALL_MODE_HINT : Config.RECALL_MODE_COLOR);
-                        TextView subtitle = rowSubtitle(row);
+                        if (!saved(ctx, Config.setRecallDisplayMode(which == 0 ? Config.RECALL_MODE_HINT : Config.RECALL_MODE_COLOR))) return;
+                        TextView subtitle = row.subtitle;
                         if (subtitle != null) {
                             subtitle.setText(Config.recallDisplayMode == Config.RECALL_MODE_HINT
                                     ? "保留原文，仅显示撤回提示" : "保留原文并用气泡颜色标识");
@@ -840,7 +803,7 @@ final class SettingsPanel {
             option.addView(label);
             option.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    Config.setStr("recallBorderColor", color);
+                    if (!saved(ctx, Config.setStr("recallBorderColor", color))) return;
                     if (subtitle != null) subtitle.setText("当前：" + recallColorName());
                     updateRecallColorSwatch(selected);
                     dialog.dismiss();
@@ -877,14 +840,14 @@ final class SettingsPanel {
                 .setView(wrap)
                 .setPositiveButton("保存", new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface d, int w) {
-                        Config.setStr("recallHintText", et.getText().toString());
+                        if (!saved(ctx, Config.setStr("recallHintText", et.getText().toString()))) return;
                         if (subtitleView != null) subtitleView.setText("当前：" + Config.recallHintText);
                         Toast.makeText(ctx, "提示文案: " + Config.recallHintText, Toast.LENGTH_SHORT).show();
                     }
                 })
                 .setNeutralButton("恢复默认", new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface d, int w) {
-                        Config.setStr("recallHintText", "撤回了一条消息");
+                        if (!saved(ctx, Config.setStr("recallHintText", "撤回了一条消息"))) return;
                         if (subtitleView != null) subtitleView.setText("当前：" + Config.recallHintText);
                         Toast.makeText(ctx, "已恢复默认提示文案", Toast.LENGTH_SHORT).show();
                     }
@@ -900,8 +863,7 @@ final class SettingsPanel {
         } catch (Throwable t) { return false; }
     }
 
-    /** 浅色品牌头：Logo + 标题 + 副标题，替代系统黑 ActionBar。 */
-    private static View buildHeader(Context ctx, boolean standalone) {
+    private static View buildHeader(Context ctx) {
         LinearLayout wrap = new LinearLayout(ctx);
         wrap.setOrientation(LinearLayout.VERTICAL);
         wrap.setBackgroundColor(Color.TRANSPARENT);
@@ -926,23 +888,12 @@ final class SettingsPanel {
             }
         } catch (Throwable ignored) { }
 
-        LinearLayout texts = new LinearLayout(ctx);
-        texts.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(ctx);
         title.setText("FeishuKit");
-        title.setTextSize(18);
+        title.setTextSize(22);
         title.setTextColor(Ui.titleColor(ctx));
         title.setTypeface(null, android.graphics.Typeface.BOLD);
-        texts.addView(title);
-        TextView sub = new TextView(ctx);
-        sub.setText(standalone
-                ? "飞书增强模块 · 桌面配置"
-                : "模块设置 · v" + DataViews.moduleVersion());
-        sub.setTextSize(12);
-        sub.setTextColor(Ui.subColor(ctx));
-        sub.setPadding(0, Ui.dp(ctx, 2), 0, 0);
-        texts.addView(sub);
-        h.addView(texts);
+        h.addView(title);
 
         wrap.addView(h, new LinearLayout.LayoutParams(-1, -2));
         View line = new View(ctx);

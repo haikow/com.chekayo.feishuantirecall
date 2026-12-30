@@ -233,6 +233,7 @@ final class DataViews {
      * 救「后台/离线被撤回」的消息 —— 撤回后服务器不下发原文, 但原文弹过通知, 在这里能翻到。
      */
     static void showNotifArchive(final Context ctx) {
+        final File archive = NotifArchive.resolveArchiveFile();
         final String content = NotifArchive.read();
         if (content.trim().isEmpty()) {
             Ui.showDialog(new AlertDialog.Builder(ctx).setTitle("后台消息存档")
@@ -273,8 +274,7 @@ final class DataViews {
                 })
                 .setNeutralButton("清空", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
-                        NotifArchive.clear();
-                        Toast.makeText(ctx, "存档已清空", Toast.LENGTH_SHORT).show();
+                        confirmClear(ctx, "后台消息存档", archive);
                     }
                 })
                 .setNegativeButton("关闭", null));
@@ -325,11 +325,29 @@ final class DataViews {
                 })
                 .setNeutralButton("清空", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
-                        try { f.delete(); } catch (Throwable t) { }
-                        Toast.makeText(ctx, "已清空", Toast.LENGTH_SHORT).show();
+                        confirmClear(ctx, "退群和移除记录", f);
                     }
                 })
                 .setNegativeButton("关闭", null));
+    }
+
+    private static void confirmClear(final Context context, String label, final File file) {
+        Ui.showDialog(new AlertDialog.Builder(context)
+                .setTitle("清空" + label + "？")
+                .setMessage("将删除当前账号的本地记录，此操作无法撤销。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("清空", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        boolean cleared = false;
+                        try {
+                            cleared = file != null && (!file.exists() || (file.isFile() && file.delete()));
+                        } catch (SecurityException denied) {
+                            android.util.Log.w("FeishuKit", "记录清除失败", denied);
+                        }
+                        Toast.makeText(context, cleared ? "已清空" : "清空失败，请重试",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }));
     }
 
     // ── 被踢群聊天记录（异步加载 + ListView ViewHolder + 200ms 防抖） ──
@@ -370,7 +388,7 @@ final class DataViews {
             if (convertView == null) {
                 TextView row = new TextView(ctx);
                 row.setTextSize(15);
-                row.setTextColor(Ui.ACCENT);
+                row.setTextColor(Ui.accent(ctx));
                 row.setPadding(Ui.dp(ctx, 4), Ui.dp(ctx, 12), Ui.dp(ctx, 4), Ui.dp(ctx, 12));
                 h = new Holder(row);
                 row.setTag(h);
@@ -793,7 +811,6 @@ final class DataViews {
         return BitmapFactory.decodeByteArray(b, 0, b.length, o);
     }
 
-    /** 赞赏码弹窗（工具页手动打开；加载失败则提示去讨论群）。 */
     static void showReward(final Context ctx) {
         Bitmap bmp = loadReward(ctx);
         if (bmp == null) {
@@ -834,7 +851,7 @@ final class DataViews {
         TextView bar = new TextView(ctx);
         bar.setText(text);
         bar.setTextSize(13);
-        bar.setTextColor(Ui.ACCENT);
+        bar.setTextColor(Ui.accent(ctx));
         bar.setTypeface(null, android.graphics.Typeface.BOLD);
         bar.setSingleLine(true);
         bar.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
@@ -1162,7 +1179,7 @@ final class DataViews {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     if (!Config.resign) {
-                        Toast.makeText(ctx, "请先开启「离职同事统计」", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(ctx, "请先开启「组织档案」", Toast.LENGTH_SHORT).show();
                         return;
                     }
                     ArchiveSync.requestRefresh(ctx);
@@ -2048,7 +2065,7 @@ final class DataViews {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
                 public void onClick(View view) {
                     if (!Config.resign) {
-                        Toast.makeText(ctx, "请先开启「离职同事统计」", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(ctx, "请先开启「组织档案」", Toast.LENGTH_SHORT).show();
                         return;
                     }
                     ArchiveSync.requestRefresh(ctx);
@@ -2076,7 +2093,7 @@ final class DataViews {
                              android.widget.HorizontalScrollView hs) {
         for (int j = 0; j < tabViews.length; j++) {
             boolean on = j == active;
-            tabViews[j].setTextColor(on ? Ui.ACCENT : Ui.subColor(ctx));
+            tabViews[j].setTextColor(on ? Ui.accent(ctx) : Ui.subColor(ctx));
             tabViews[j].setTypeface(null, on ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
         }
         final View cur = tabViews[active];
@@ -2090,8 +2107,8 @@ final class DataViews {
 
     /** 记录页后台刷新人数文本（展示全量含历史人数 + 当前登录账号人数）；不阻塞 UI 线程。 */
     static View archiveCountRow(final Context ctx, final boolean resigned, View.OnClickListener click) {
-        final View row = Ui.navRow(ctx, resigned ? "离职名单" : "全员档案", "正在读取…", Ui.ACCENT, click);
-        final TextView subtitle = (TextView) ((ViewGroup) ((ViewGroup) row).getChildAt(0)).getChildAt(1);
+        final Ui.NavRow row = Ui.navRow(ctx, resigned ? "离职名单" : "全员档案", "正在读取…", Ui.ACCENT, click);
+        final TextView subtitle = row.subtitle;
         final String[] revision = { null };
         final AtomicBoolean busy = new AtomicBoolean(false);
         final Runnable reload = new Runnable() {

@@ -1,8 +1,9 @@
 # 文档索引
 
-当前发布版本为 **1.8.17**（API 102 为 **1.8.17-api102**）。
+当前仓库版本为 **1.8.20**（API 102 为 **1.8.20-api102**）。
 
-- [更新公告](RELEASE_NOTES_1.8.17.md)
+- [当前版本更新说明（legacy）](../version.json) / [当前版本更新说明（API 102）](../version-api102.json)
+- [历史更新公告（1.8.17）](RELEASE_NOTES_1.8.17.md)
 - [组织档案与离职记录](ORGANIZATION_ARCHIVE.md)
 - [适配与诊断](COMPATIBILITY_AND_DIAGNOSTICS.md)
 

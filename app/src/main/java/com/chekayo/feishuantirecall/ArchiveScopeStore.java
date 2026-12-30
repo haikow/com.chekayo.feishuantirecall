@@ -2,7 +2,6 @@ package com.chekayo.feishuantirecall;
 
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.Iterator;
 import org.json.JSONObject;
@@ -87,24 +86,8 @@ final class ArchiveScopeStore {
         }
     }
 
-    static void write(File file, String value) throws Exception { writeBytes(file, value.getBytes("UTF-8")); }
-    static void writeBytes(File file, byte[] value) throws Exception {
-        File parent = file.getParentFile();
-        if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create archive directory");
-        File temp = new File(parent, file.getName() + ".scope.tmp");
-        try (FileOutputStream output = new FileOutputStream(temp)) {
-            output.write(value); output.flush(); output.getFD().sync();
-        }
-        if (!temp.renameTo(file)) {
-            try { Replace26.move(temp, file); }
-            catch (Exception | LinkageError error) { temp.delete(); throw new IOException("Atomic archive replacement failed", error); }
-        }
-    }
-    private static final class Replace26 {
-        static void move(File temp, File target) throws IOException {
-            java.nio.file.Files.move(temp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        }
+    static void write(File file, String value) throws Exception {
+        AtomicFiles.write(file, value.getBytes("UTF-8"));
     }
     private ArchiveScopeStore() { }
 }

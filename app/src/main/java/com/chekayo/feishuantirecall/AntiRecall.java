@@ -151,16 +151,7 @@ public class AntiRecall {
                 @Override public void onReceive(android.content.Context x, android.content.Intent i) {
                     String act = i.getAction();
                     if (Config.ACTION_SYNC.equals(act)) {
-                        Config.onSyncReceive(i.getStringExtra("json"));
-                        if (isMain) {
-                            RecallBubbleUi.schedule();
-                            try {
-                                nativeSetRecall(Config.antirecall);
-                                nativeSetKeepKicked(Config.keepkicked);
-                                nativeSetDiag(Config.diaglog);
-                                nativeSetLeaveNotify(Config.leavenotify);
-                            } catch (Throwable ignored) {}
-                        }
+                        Config.requestSync();
                     } else if (isMain && ArchiveSync.ACTION_REFRESH.equals(act)) {
                         com.chekayo.larkresign.ResignTracker.requestRefresh("桌面刷新请求");
                     } else if (isMain && ArchiveSync.ACTION_PULL.equals(act)) {

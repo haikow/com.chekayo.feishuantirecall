@@ -20,7 +20,7 @@
 
 Android（Xposed/LSPosed 模块，包名 `com.chekayo.feishuantirecall`）：
 
-本次更新为 **1.8.17**（API 102 为 **1.8.17-api102**）。更新公告见 [1.8.17 更新说明](docs/RELEASE_NOTES_1.8.17.md)，使用与适配说明见 [文档索引](docs/README.md)。
+仓库版本为 **1.8.20**（API 102 为 **1.8.20-api102**）。更新说明：[legacy](version.json) · [API 102](version-api102.json) · [文档索引](docs/README.md)。
 
 | 功能 | 说明 |
 |---|---|
@@ -81,7 +81,11 @@ build.sh / build.ps1    一键构建（Linux / Windows）
 1. Root + [LSPosed](https://github.com/LSPosed/LSPosed)（或 Xposed 框架）。
 2. 安装 Release 中的 APK（或本地 `build.ps1` / `build.sh` 产物），在 LSPosed 勾选作用域为飞书 / Lark，重启飞书。
 3. 打开设置：桌面 **FeishuKit** 图标，或飞书「我 → 设置 → 模块设置」。
-4. 若在工具页点过「隐藏桌面图标」，LSPosed 的启动入口也会失效——到系统设置 → 应用 → FeishuKit → 启用即可恢复。
+4. 「功能」调整开关；「记录」查看本地数据；「设置」管理备份、运行状态、诊断、更新和关于信息。
+
+组织档案及定时更新默认关闭，已有明确设置保留。关闭开关不会删除已存资料。后台消息和退群记录清空前会要求确认。
+
+剪贴板导入只修改明确提供的配置项。ZIP 备份包含本地配置与记录，**未加密**，解压后总量上限为 32 MiB（含清单）。恢复前会校验文件，覆盖同名数据，写入失败时尝试回滚。请妥善保管备份，恢复期间不要切换账号或结束应用。
 
 ## 版本适配
 

@@ -117,26 +117,22 @@ public final class DataMigration {
     private static void exportAsync(final Activity activity, final Uri uri) {
         new Thread(new Runnable() {
             @Override public void run() {
+                File temporary = null;
                 try {
-                    HistoricalArchiveScanner.compactStoredArchives(activity.getFilesDir());
                     List<FileItem> files = collect(activity.getFilesDir());
-                    OutputStream raw = activity.getContentResolver().openOutputStream(uri, "w");
-                    if (raw == null) throw new Exception("目标文件不可写");
-                    ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(raw));
-                    try {
-                        JSONObject manifest = new JSONObject();
-                        manifest.put("format", 2);
-                        manifest.put("moduleVersion", ModuleBuild.VERSION);
-                        manifest.put("createdAt", System.currentTimeMillis());
-                        manifest.put("sourcePackage", activity.getPackageName());
-                        putBytes(zip, "manifest.json", manifest.toString(2).getBytes("UTF-8"));
-                        byte[] buf = new byte[BUF_SIZE];
-                        for (FileItem item : files) putFile(zip, item.file, item.path, buf);
-                    } finally { zip.close(); }
+                    temporary = File.createTempFile("backup-", ".zip", activity.getCacheDir());
+                    writeBackup(new FileOutputStream(temporary), files, activity.getPackageName());
+                    try (InputStream input = new BufferedInputStream(new FileInputStream(temporary));
+                         OutputStream output = activity.getContentResolver().openOutputStream(uri, "wt")) {
+                        if (output == null) throw new java.io.IOException("目标文件不可写");
+                        transfer(input, output, Long.MAX_VALUE);
+                    }
                     done(activity, "备份完成，共 " + files.size() + " 个数据文件");
                 } catch (Throwable t) {
                     logWarn("export backup failed", t);
                     done(activity, "备份失败: " + safeMessage(t));
+                } finally {
+                    if (temporary != null) temporary.delete();
                 }
             }
         }, "fucklark-backup-export").start();
@@ -145,9 +141,12 @@ public final class DataMigration {
     private static void importAsync(final Activity activity, final Uri uri) {
         new Thread(new Runnable() {
             @Override public void run() {
-                File stage = new File(activity.getCacheDir(), "fucklark_restore_" + System.currentTimeMillis());
+                File stage = null;
+                boolean committed = false;
                 try {
-                    if (!stage.mkdirs()) throw new Exception("无法创建导入临时目录");
+                    File root = activity.getFilesDir();
+                    stage = File.createTempFile("restore-", ".tmp", root);
+                    if (!stage.delete() || !stage.mkdir()) throw new java.io.IOException("无法创建临时目录");
                     InputStream raw = activity.getContentResolver().openInputStream(uri);
                     if (raw == null) throw new Exception("备份文件不可读");
                     Set<String> extracted = extractValidated(raw, stage);
@@ -156,24 +155,19 @@ public final class DataMigration {
                     int format = manifest.optInt("format", 0);
                     if (format != 1 && format != 2) throw new Exception("不支持的备份格式");
                     validateJsonFiles(stage, extracted);
-                    File root = activity.getFilesDir();
-                    int restored = 0;
-                    for (String path : extracted) {
-                        if ("manifest.json".equals(path)) continue;
-                        atomicCopy(new File(stage, path), new File(root, path));
-                        restored++;
+                    int restored = restoreFiles(stage, root, extracted);
+                    committed = true;
+                    if (extracted.contains("fucklark_cfg.json")) {
+                        Config.setFilesDir(root);
+                        Config.load();
+                        Config.syncAfterRestore(activity);
                     }
-                    HistoricalArchiveScanner.compactStoredArchives(root);
-                    Config.setFilesDir(root);
-                    Config.load();
-                    Config.syncAfterRestore(activity);
-                    if (!Config.MODULE_PKG.equals(activity.getPackageName())) {
-                        try { ArchiveSync.pushAll(); } catch (Throwable ignored) {}
-                    }
-                    done(activity, "恢复完成，共 " + restored + " 个数据文件；建议重启飞书");
+                    boolean synced = Config.MODULE_PKG.equals(activity.getPackageName()) || ArchiveSync.pushAll();
+                    done(activity, "本地已恢复 " + restored + " 个数据文件" +
+                            (synced ? "，建议重启飞书" : "，档案尚未同步"));
                 } catch (Throwable t) {
                     logWarn("import backup failed", t);
-                    done(activity, "恢复失败，未通过校验: " + safeMessage(t));
+                    done(activity, (committed ? "本地已恢复，同步失败：" : "恢复失败：") + safeMessage(t));
                 } finally { deleteTree(stage); }
             }
         }, "fucklark-backup-import").start();
@@ -284,7 +278,6 @@ public final class DataMigration {
         if (!stageCanonical.endsWith(File.separator)) stageCanonical += File.separator;
         ZipInputStream zip = new ZipInputStream(new BufferedInputStream(raw));
         long total = 0;
-        byte[] buf = new byte[BUF_SIZE];
         try {
             ZipEntry e;
             while ((e = zip.getNextEntry()) != null) {
@@ -299,12 +292,7 @@ public final class DataMigration {
                 if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new Exception("无法创建临时目录");
                 OutputStream out = new BufferedOutputStream(new FileOutputStream(dst));
                 try {
-                    int n;
-                    while ((n = zip.read(buf)) != -1) {
-                        total += n;
-                        if (total > MAX_BACKUP_BYTES) throw new Exception("备份超过 32MB 限制");
-                        out.write(buf, 0, n);
-                    }
+                    total += transfer(zip, out, MAX_BACKUP_BYTES - total);
                 } finally { out.close(); }
                 zip.closeEntry();
             }
@@ -314,52 +302,112 @@ public final class DataMigration {
 
     private static void validateJsonFiles(File stage, Set<String> names) throws Exception {
         for (String name : names) {
-            if (!name.endsWith(".json")) continue;
-            try {
-                String json = readText(new File(stage, name)).trim();
-                if (json.startsWith("{")) new JSONObject(json);
-                else if (json.startsWith("[")) new JSONArray(json);
-                else throw new Exception("JSON 顶层必须是对象或数组");
-            }
-            catch (Throwable t) { throw new Exception("JSON 数据损坏: " + name); }
+            if (name.endsWith(".json")) validateJson(name, readText(new File(stage, name)));
         }
     }
 
-    private static void atomicCopy(File src, File dst) throws Exception {
-        File parent = dst.getParentFile();
-        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new Exception("无法创建目标目录");
-        File tmp = new File(parent, dst.getName() + ".restore.tmp");
-        copy(src, tmp);
-        if (dst.exists() && !dst.delete()) { tmp.delete(); throw new Exception("无法替换 " + dst.getName()); }
-        if (!tmp.renameTo(dst)) { copy(tmp, dst); tmp.delete(); }
+    private static void validateJson(String name, String text) throws Exception {
+        try {
+            String json = text.trim();
+            if ("fucklark_cfg.json".equals(name)) Config.validateBackup(new JSONObject(json));
+            else if (json.startsWith("{")) new JSONObject(json);
+            else if (json.startsWith("[")) new JSONArray(json);
+            else throw new IllegalArgumentException();
+        } catch (Exception invalid) {
+            throw new java.io.IOException("数据无效：" + name, invalid);
+        }
     }
 
-    private static void copy(File src, File dst) throws Exception {
-        InputStream in = new BufferedInputStream(new FileInputStream(src));
-        OutputStream out = new BufferedOutputStream(new FileOutputStream(dst));
-        byte[] buf = new byte[BUF_SIZE];
-        try { int n; while ((n = in.read(buf)) != -1) out.write(buf, 0, n); }
-        finally { try { in.close(); } finally { out.close(); } }
+    static synchronized int restoreFiles(File stage, File root, Set<String> paths) throws java.io.IOException {
+        if (!root.isDirectory() && !root.mkdirs()) throw new java.io.IOException("无法创建目标目录");
+        File rollback = File.createTempFile("rollback-", ".tmp", root);
+        if (!rollback.delete() || !rollback.mkdir()) throw new java.io.IOException("无法创建回滚目录");
+        List<String> replaced = new ArrayList<String>();
+        boolean keepOriginals = false;
+        try {
+            for (String path : paths) {
+                if ("manifest.json".equals(path)) continue;
+                File source = new File(stage, path);
+                File target = new File(root, path);
+                File original = new File(rollback, path);
+                ensureParent(target);
+                if (target.exists()) {
+                    ensureParent(original);
+                    if (!target.isFile() || !target.renameTo(original))
+                        throw new java.io.IOException("无法暂存原文件：" + target.getName());
+                }
+                replaced.add(path);
+                if (!source.renameTo(target)) throw new java.io.IOException("无法恢复：" + target.getName());
+            }
+            return replaced.size();
+        } catch (Exception failure) {
+            for (int index = replaced.size() - 1; index >= 0; index--) {
+                String path = replaced.get(index);
+                File target = new File(root, path);
+                File original = new File(rollback, path);
+                if (target.exists() && !target.delete()) keepOriginals = true;
+                if (original.exists() && !original.renameTo(target)) keepOriginals = true;
+            }
+            if (keepOriginals) throw new java.io.IOException("回滚未完成，原件保留在 " + rollback.getName(), failure);
+            throw new java.io.IOException("已撤销本次写入，" + safeMessage(failure), failure);
+        } finally {
+            if (!keepOriginals) deleteTree(rollback);
+        }
     }
 
-    private static void putFile(ZipOutputStream zip, File file, String path, byte[] buf) throws Exception {
-        zip.putNextEntry(new ZipEntry(path));
-        InputStream in = new BufferedInputStream(new FileInputStream(file));
-        try { int n; while ((n = in.read(buf)) != -1) zip.write(buf, 0, n); }
-        finally { in.close(); zip.closeEntry(); }
+    private static void ensureParent(File file) throws java.io.IOException {
+        File parent = file.getParentFile();
+        if (!parent.isDirectory() && !parent.mkdirs()) throw new java.io.IOException("无法创建目标目录");
     }
 
-    private static void putBytes(ZipOutputStream zip, String path, byte[] bytes) throws Exception {
-        zip.putNextEntry(new ZipEntry(path)); zip.write(bytes); zip.closeEntry();
+    static void writeBackup(OutputStream output, List<FileItem> files, String sourcePackage) throws Exception {
+        try (ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(output))) {
+            JSONObject manifest = new JSONObject();
+            manifest.put("format", 2);
+            manifest.put("moduleVersion", ModuleBuild.VERSION);
+            manifest.put("createdAt", System.currentTimeMillis());
+            manifest.put("sourcePackage", sourcePackage);
+            byte[] header = manifest.toString().getBytes("UTF-8");
+            zip.putNextEntry(new ZipEntry("manifest.json"));
+            zip.write(header);
+            zip.closeEntry();
+            long remaining = MAX_BACKUP_BYTES - header.length;
+            for (FileItem item : files) {
+                if (!allowed(item.path)) throw new java.io.IOException("无法备份：" + item.path);
+                zip.putNextEntry(new ZipEntry(item.path));
+                try (InputStream input = new BufferedInputStream(new FileInputStream(item.file))) {
+                    if (item.path.endsWith(".json")) {
+                        ByteArrayOutputStream data = new ByteArrayOutputStream();
+                        remaining -= transfer(input, data, remaining);
+                        validateJson(item.path, data.toString("UTF-8"));
+                        data.writeTo(zip);
+                    } else {
+                        remaining -= transfer(input, zip, remaining);
+                    }
+                }
+                zip.closeEntry();
+            }
+        }
     }
 
-    private static String readText(File f) throws Exception {
-        InputStream in = new FileInputStream(f);
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buf = new byte[4096];
-        try { int n; while ((n = in.read(buf)) != -1) out.write(buf, 0, n); }
-        finally { in.close(); }
-        return new String(out.toByteArray(), "UTF-8");
+    private static long transfer(InputStream input, OutputStream output, long limit) throws java.io.IOException {
+        byte[] buffer = new byte[BUF_SIZE];
+        long total = 0;
+        int count;
+        while ((count = input.read(buffer)) != -1) {
+            total += count;
+            if (total > limit) throw new java.io.IOException("备份解压后超过 32 MiB");
+            output.write(buffer, 0, count);
+        }
+        return total;
+    }
+
+    private static String readText(File file) throws Exception {
+        try (InputStream input = new FileInputStream(file)) {
+            ByteArrayOutputStream data = new ByteArrayOutputStream();
+            transfer(input, data, MAX_BACKUP_BYTES);
+            return data.toString("UTF-8");
+        }
     }
 
     private static Activity activityOf(Context context) {

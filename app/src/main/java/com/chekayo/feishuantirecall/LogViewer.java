@@ -144,7 +144,7 @@ final class LogViewer {
 
         private static Button button(Context context, LinearLayout parent, String title) {
             Button button = new Button(context); button.setText(title); button.setTextSize(13);
-            button.setAllCaps(false); button.setTextColor(Ui.ACCENT);
+            button.setAllCaps(false); button.setTextColor(Ui.accent(context));
             button.setStateListAnimator(null);
             button.setBackgroundTintList(android.content.res.ColorStateList.valueOf(
                     Ui.isNight(context) ? 0xFF2D3B52 : 0xFFEAF1FC));
@@ -213,8 +213,8 @@ final class LogViewer {
                     : android.graphics.Color.TRANSPARENT, 10));
             rawTab.setBackground(round(context, rawMode ? (Ui.isNight(context) ? 0xFF2D3B52 : 0xFFFFFFFF)
                     : android.graphics.Color.TRANSPARENT, 10));
-            overviewTab.setTextColor(!rawMode ? Ui.ACCENT : Ui.subColor(context));
-            rawTab.setTextColor(rawMode ? Ui.ACCENT : Ui.subColor(context));
+            overviewTab.setTextColor(!rawMode ? Ui.accent(context) : Ui.subColor(context));
+            rawTab.setTextColor(rawMode ? Ui.accent(context) : Ui.subColor(context));
             overviewTab.setSelected(!rawMode); rawTab.setSelected(rawMode);
             filter.setEnabled(!rawMode);
         }
@@ -233,7 +233,7 @@ final class LogViewer {
                 if (Config.MODULE_PKG.equals(context.getPackageName())) {
                     text.setText("暂无当前应用的本地日志。\n\n飞书进程的诊断日志，请从飞书内的模块设置面板查看。");
                 } else if (diagnostic && !Config.diaglog) {
-                    text.setText("暂无日志\n\n诊断日志开关当前未开启，请先在「核心 → 诊断日志」打开后再复现。");
+                    text.setText("暂无日志\n\n诊断日志开关当前未开启，请先在「设置 → 诊断日志」打开后再复现。");
                 } else {
                     text.setText("暂无日志");
                 }
@@ -272,7 +272,7 @@ final class LogViewer {
             TextView meta = new TextView(context);
             meta.setText(entry.category + "  ·  " + (entry.error ? "需关注" : "运行记录")
                     + (entry.count > 1 ? "  ·  共 " + entry.count + " 次" : ""));
-            meta.setTextSize(11); meta.setTextColor(entry.error ? Ui.DANGER : Ui.ACCENT); card.addView(meta);
+            meta.setTextSize(11); meta.setTextColor(entry.error ? Ui.DANGER : Ui.accent(context)); card.addView(meta);
             TextView title = new TextView(context); title.setText(entry.title); title.setTextSize(15);
             title.setTypeface(Typeface.DEFAULT, Typeface.BOLD); title.setTextColor(Ui.titleColor(context));
             title.setPadding(0, Ui.dp(context, 6), 0, Ui.dp(context, 4)); card.addView(title);

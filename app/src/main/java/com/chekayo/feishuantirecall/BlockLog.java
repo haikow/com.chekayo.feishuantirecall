@@ -80,12 +80,12 @@ final class BlockLog {
                     event.put("package", c.getPackageName()); event.put("widget", widget); event.put("id", id);
                     event.put("process", android.os.Build.VERSION.SDK_INT >= 28
                             ? android.app.Application.getProcessName() : c.getPackageName());
-                    // 无论跨应用 Provider/广播是否被系统拦截，本进程始终留一份可读记录。
                     try { appendLocal(c, event.toString()); savedLocal = true; }
                     catch (Throwable t) { android.util.Log.w("fucklark", "本地屏蔽日志写入失败", t); }
                     Bundle args = new Bundle(); args.putString("json", event.toString());
                     Bundle result = c.getContentResolver().call(ConfigProvider.URI, "blockLogAdd", null, args);
-                    if (result == null || !result.getBoolean("ok")) sendEvent(c, event.toString());
+                    if (result == null || !result.getBoolean("ok"))
+                        android.util.Log.w("FeishuKit", "屏蔽日志未同步");
                 } catch (Throwable t) {
                     android.util.Log.w("fucklark", savedLocal ? "屏蔽日志跨进程发送失败；本地记录已保留"
                             : "屏蔽日志保存失败", t);
@@ -175,30 +175,6 @@ final class BlockLog {
     static String localFallback(Context ctx) {
         try { return "模块配置源暂不可用，以下是当前应用的本地记录：\n\n" + readLocal(ctx); }
         catch (Throwable t) { return "本地屏蔽日志读取失败：" + t.getClass().getSimpleName(); }
-    }
-    private static void sendEvent(Context c, String json) throws Exception {
-        // 不可发现 Provider 时，显式组件广播仍能跨应用传递。
-        android.content.Intent i = new android.content.Intent("com.chekayo.feishuantirecall.BLOCK_LOG_ADD");
-        i.setComponent(new android.content.ComponentName(Config.MODULE_PKG, BlockLog.Receiver.class.getName()));
-        i.putExtra("json", json); c.sendBroadcast(i);
-    }
-
-    public static class Receiver extends android.content.BroadcastReceiver {
-        @Override public void onReceive(final Context c, final android.content.Intent i) {
-            if (c == null || i == null) return;
-            if (!"com.chekayo.feishuantirecall.BLOCK_LOG_ADD".equals(i.getAction())) return;
-            final String json = i.getStringExtra("json");
-            if (!isValidEventJson(json)) return;
-            final PendingResult pending = goAsync();
-            IO.execute(new Runnable() {
-                @Override public void run() {
-                    try {
-                        appendLocal(c, json);
-                    } catch (Throwable t) { android.util.Log.w("fucklark", "日志广播处理失败", t); }
-                    finally { pending.finish(); }
-                }
-            });
-        }
     }
     private BlockLog() {}
 }

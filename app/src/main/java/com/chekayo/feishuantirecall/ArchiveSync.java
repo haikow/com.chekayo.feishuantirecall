@@ -1,6 +1,5 @@
 package com.chekayo.feishuantirecall;
 
-import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
@@ -21,8 +20,6 @@ import java.util.zip.GZIPOutputStream;
  * 仅对 <= 200KB 的小文件保留 经鉴权的 putFile 兜底。
  */
 public final class ArchiveSync {
-    public static final String ACTION_PUSH = "com.chekayo.feishuantirecall.ARCHIVE_PUSH";
-    /** 模块 → 飞书：请把档案/离职名单推过来（模块进程活着时才收得到 PUSH）。 */
     public static final String ACTION_PULL = "com.chekayo.feishuantirecall.ARCHIVE_PULL";
     public static final String ACTION_REFRESH = "com.chekayo.feishuantirecall.ARCHIVE_REFRESH";
     public static final String ACTION_OPEN_PROFILE = "com.chekayo.feishuantirecall.OPEN_PROFILE";
@@ -257,12 +254,5 @@ public final class ArchiveSync {
         boolean organization = pushToModule("organization_tree.json");
         boolean history = pushHistorySnapshot(false);
         return profiles && resigned && events && organization && history;
-    }
-
-    /** 模块进程接收小文件档案推送并落盘（manifest 注册）。 */
-    public static class Receiver extends BroadcastReceiver {
-        @Override public void onReceive(Context context, Intent intent) {
-            // 无法可靠校验发送 UID 的旧广播上传已停用；仅接受鉴权 Provider 提交。
-        }
     }
 }

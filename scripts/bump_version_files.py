@@ -42,6 +42,8 @@ def scan_git_tags(root: pathlib.Path) -> tuple[int, str, set[str], set[str]]:
         ["git", "-C", str(root), "tag", "-l"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     max_base_vc = 0
@@ -104,9 +106,11 @@ def normalize_changelog(
     else:
         rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD~5..HEAD"
         res = subprocess.run(
-            ["git", "-C", str(root), "log", rev_range, "--no-merges", "--pretty=format:%s"],
+            ["git", "-C", str(root), "log", rev_range, "--no-merges", "--encoding=UTF-8", "--pretty=format:%s"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if res.returncode == 0:

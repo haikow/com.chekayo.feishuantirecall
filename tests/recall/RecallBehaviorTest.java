@@ -233,6 +233,76 @@ public final class RecallBehaviorTest {
         }
     }
 
+    private static void testBackupRoundTrip() throws Exception {
+        File root = new File("build/backup-test-" + System.nanoTime());
+        File source = new File(root, "source");
+        File stage = new File(root, "stage");
+        File target = new File(root, "target");
+        try {
+            Config.write(new File(source, "leave_log.txt"), "新记录");
+            Config.write(new File(source, "notif_archive.txt"), "通知");
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            DataMigration.writeBackup(bytes, DataMigration.collect(source), "local.test");
+            Set<String> paths = DataMigration.extractValidated(new ByteArrayInputStream(bytes.toByteArray()), stage);
+            DataMigration.restoreFiles(stage, target, paths);
+            check("新记录".equals(Config.read(new File(target, "leave_log.txt")))
+                    && !new File(target, "manifest.json").exists(), "backup round trip");
+            Config.write(new File(stage, "leave_log.txt"), "覆盖");
+            Config.write(new File(stage, "kicked_1.txt"), "新增");
+            boolean failed = false;
+            try {
+                DataMigration.restoreFiles(stage, target, new LinkedHashSet<String>(Arrays.asList(
+                        "leave_log.txt", "kicked_1.txt", "missing.txt")));
+            } catch (java.io.IOException expected) { failed = true; }
+            check(failed && "新记录".equals(Config.read(new File(target, "leave_log.txt")))
+                    && !new File(target, "kicked_1.txt").exists(), "restore rolls back overwrites and additions");
+            try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(new File(source, "leave_log.txt"), "rw")) {
+                file.setLength(32L * 1024 * 1024);
+            }
+            boolean refused = false;
+            try {
+                DataMigration.writeBackup(new ByteArrayOutputStream(), DataMigration.collect(source), "local.test");
+            } catch (java.io.IOException expected) { refused = true; }
+            check(refused, "export counts manifest and all uncompressed bytes");
+            Config.write(new File(source, "leave_log.txt"), "正常");
+            Config.write(new File(source, "fucklark_cfg.json"), "{\"schema\":1}");
+            boolean invalid = false;
+            try {
+                DataMigration.writeBackup(new ByteArrayOutputStream(), DataMigration.collect(source), "local.test");
+            } catch (Exception expected) { invalid = true; }
+            check(invalid, "export refuses an incomplete settings snapshot");
+        } finally {
+            deleteTree(root);
+        }
+    }
+
+    private static void testSettingsImport() throws Exception {
+        File root = new File("build/settings-test-" + System.nanoTime());
+        File previousFile = Config.cfgFile;
+        try {
+            Config.setFilesDir(root);
+            Config.messageTimeAlways = true;
+            Config.resign = false;
+            check(Config.applyImportedSnapshot("{\"diaglog\":true}") && Config.diaglog
+                    && Config.messageTimeAlways && !Config.resign, "partial import preserves other settings");
+            String before = Config.snapshot();
+            check(!Config.applyImportedSnapshot("{\"schema\":1}"), "metadata is not a settings change");
+            check(!Config.applyImportedSnapshot("{\"diaglog\":\"false\"}"), "reject wrong option type");
+            check(before.equals(Config.snapshot()), "invalid import does not mutate settings");
+            check(!ArchiveOptions.read(root).enabled, "periodic archive is opt-in");
+            Config.setFilesDir(Config.cfgFile);
+            check(!Config.applyImportedSnapshot("{\"diaglog\":false}") && before.equals(Config.snapshot()),
+                    "failed write must not change active settings");
+            boolean rejected = false;
+            try { Config.set("diaglog", false); }
+            catch (IllegalStateException expected) { rejected = true; }
+            check(rejected && before.equals(Config.snapshot()), "failed switch write leaves state unchanged");
+        } finally {
+            Config.cfgFile = previousFile;
+            deleteTree(root);
+        }
+    }
+
     private static void testDiagTruncateUtf8Safety() throws Exception {
         File dir = new File("build/diag-utf8-test-" + System.nanoTime());
         dir.mkdirs();
@@ -490,6 +560,8 @@ public final class RecallBehaviorTest {
             testDataMigrationAllowlistAndZipSlip();
             testDiagTruncateUtf8Safety();
             testProfileSanitizationAndClassification();
+            testSettingsImport();
+            testBackupRoundTrip();
 
             System.out.println("PASS: " + checks + " Java recall checks");
         } finally {

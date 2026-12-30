@@ -16,8 +16,8 @@ public final class ArchiveOptions {
     static ArchiveOptions read(File files) {
         try {
             JSONObject value = ArchiveScopeStore.read(new File(files, "archive_options.json"));
-            return new ArchiveOptions(value.optBoolean("enabled", true), value.optInt("minutes", DEFAULT_MINUTES));
-        } catch (Exception ignored) { return new ArchiveOptions(true, DEFAULT_MINUTES); }
+            return new ArchiveOptions(value.optBoolean("enabled", false), value.optInt("minutes", DEFAULT_MINUTES));
+        } catch (Exception ignored) { return new ArchiveOptions(false, DEFAULT_MINUTES); }
     }
     static void save(File files, ArchiveOptions options) throws Exception {
         ArchiveScopeStore.write(new File(files, "archive_options.json"),

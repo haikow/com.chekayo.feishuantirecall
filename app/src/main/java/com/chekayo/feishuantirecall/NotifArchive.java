@@ -236,13 +236,6 @@ public class NotifArchive {
         } catch (Throwable t) { return 0; }
     }
 
-    public static synchronized void clear() {
-        try {
-            File f = resolveArchiveFile();
-            if (f != null && f.exists()) f.delete();
-        } catch (Throwable ignored) {}
-    }
-
     static byte[] readBytes(File f) throws Exception {
         FileInputStream is = new FileInputStream(f);
         byte[] b = new byte[(int) f.length()];

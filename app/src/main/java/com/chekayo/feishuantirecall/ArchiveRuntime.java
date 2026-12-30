@@ -14,7 +14,7 @@ public final class ArchiveRuntime {
     private static volatile Context context;
     private static volatile ClassLoader loader;
     private static volatile ArchiveScope session;
-    private static volatile ArchiveOptions options = new ArchiveOptions(true, 60);
+    private static volatile ArchiveOptions options = new ArchiveOptions(false, ArchiveOptions.DEFAULT_MINUTES);
     private static boolean installed;
     private static java.util.concurrent.ScheduledExecutorService workerExecutor;
     private static long revision;
@@ -158,7 +158,7 @@ public final class ArchiveRuntime {
             Diag.once("档案范围同步至模块进程未获确认，将自动重试");
             return;
         }
-        options = new ArchiveOptions(response.getBoolean("enabled", true), response.getInt("minutes", 60));
+        options = new ArchiveOptions(response.getBoolean("enabled", false), response.getInt("minutes", ArchiveOptions.DEFAULT_MINUTES));
         ArchiveScope expected = session;
         if (expected != null && isCurrent(expected)) {
             long[] acknowledged = response.getLongArray("acknowledged");
