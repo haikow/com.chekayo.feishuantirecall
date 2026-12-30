@@ -6,93 +6,217 @@ import android.text.InputType;
 import android.view.View;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.TextView;
 import android.widget.Toast;
 
-/** 定时拉取仅在宿主运行且档案总开关开启时执行，频率以整数分钟保存。 */
-final class ArchiveSettings {
-    static void add(final Context context, LinearLayout parent) {
-        View schedule = Ui.switchRow(context, "定时更新组织档案",
-                Config.resign ? "仅在飞书运行时更新" : "请先在「功能」开启组织档案",
-                ArchiveRuntime.options(context).enabled, new Ui.OnToggle() {
-            public void on(boolean enabled) throws Exception {
-                ArchiveOptions old = ArchiveRuntime.options(context);
-                ArchiveRuntime.saveOptions(context, new ArchiveOptions(enabled, old.minutes));
-            }
-        });
-        Ui.setRowEnabled(schedule, Config.resign);
-        parent.addView(schedule);
-        parent.addView(Ui.dividerRow(context));
-        final Ui.NavRow row = Ui.navRow(context, "自动更新频率", ArchiveRuntime.options(context).minutes + " 分钟 · 默认 60 分钟",
-                Ui.ACCENT, null);
-        row.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View ignored) {
-                final EditText input = new EditText(context);
-                input.setInputType(InputType.TYPE_CLASS_NUMBER); input.setSingleLine(true);
-                input.setText(String.valueOf(ArchiveRuntime.options(context).minutes)); input.selectAll();
-                LinearLayout box = new LinearLayout(context); box.setOrientation(LinearLayout.VERTICAL);
-                int p = Ui.dp(context, 20); box.setPadding(p, p, p, p); box.addView(input);
-                TextView note = new TextView(context); note.setText("单位：分钟，范围 1–10080。宿主关闭、退出账号或关闭档案功能时停止拉取。");
-                note.setTextColor(Ui.subColor(context)); note.setTextSize(12); box.addView(note);
-                final AlertDialog dialog = Ui.showDialog(new AlertDialog.Builder(context).setTitle("自动更新频率")
-                        .setView(box).setPositiveButton("保存", null).setNegativeButton("取消", null));
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new View.OnClickListener() {
-                    public void onClick(View view) {
-                        try {
-                            int minutes = Integer.parseInt(input.getText().toString());
-                            ArchiveRuntime.saveOptions(context, new ArchiveOptions(ArchiveRuntime.options(context).enabled, minutes));
-                            row.subtitle.setText(minutes + " 分钟 · 默认 60 分钟");
-                            dialog.dismiss();
-                        } catch (NumberFormatException invalid) { input.setError("请输入整数分钟"); }
-                        catch (IllegalArgumentException invalid) { input.setError("请输入 1 至 10080 分钟"); }
-                        catch (Exception unavailable) { input.setError("设置未同步，请重试"); }
-                    }
-                });
-            }
-        });
-        Ui.setRowEnabled(row, Config.resign);
-        parent.addView(row); parent.addView(Ui.dividerRow(context));
-        final Ui.NavRow refreshRow = Ui.navRow(context, "立即刷新当前组织", AccountPaths.label(context), Ui.ACCENT,
-                new View.OnClickListener() {
-                    public void onClick(View v) {
-                        if (!Config.resign) {
-                            Toast.makeText(context, "请先在「功能」开启「组织档案」", Toast.LENGTH_SHORT).show();
-                            return;
-                        }
-                        if (ArchiveRuntime.current(context) == null) {
-                            Toast.makeText(context, "当前账号或企业尚未确认，请先登录并重启飞书", Toast.LENGTH_LONG).show();
-                            return;
-                        }
-                        ArchiveSync.requestRefresh(context);
-                        Toast.makeText(context, "已请求迁移旧档案并刷新当前组织", Toast.LENGTH_SHORT).show();
-                    }
-                });
-        final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
-        final Runnable refreshScopeLabel = new Runnable() {
-            public void run() {
-                if (!refreshRow.isAttachedToWindow()) return;
-                refreshRow.subtitle.setText(AccountPaths.label(context));
-                ui.postDelayed(this, 2000);
-            }
-        };
-        refreshRow.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            public void onViewAttachedToWindow(View view) { ui.removeCallbacks(refreshScopeLabel); ui.post(refreshScopeLabel); }
-            public void onViewDetachedFromWindow(View view) { ui.removeCallbacks(refreshScopeLabel); }
-        });
-        parent.addView(refreshRow);
-        if (Config.MODULE_PKG.equals(context.getPackageName())) {
-            parent.addView(Ui.dividerRow(context));
-            parent.addView(Ui.navRow(context, "档案来源应用", "多个飞书应用分别保存，选择当前查看的来源", Ui.ACCENT,
-                    new View.OnClickListener() { public void onClick(View view) {
-                        final String[] sources = ArchiveScopeStore.sources(context.getFilesDir());
-                        if (sources.length == 0) { Toast.makeText(context, "请先打开飞书同步当前范围", Toast.LENGTH_SHORT).show(); return; }
-                        new AlertDialog.Builder(context).setTitle("档案来源").setItems(sources,
-                                new android.content.DialogInterface.OnClickListener() { public void onClick(android.content.DialogInterface dialog, int index) {
-                                    try { ArchiveScopeStore.select(context.getFilesDir(), sources[index]); }
-                                    catch (Exception ignored) { Toast.makeText(context, "切换失败", Toast.LENGTH_SHORT).show(); }
-                                } }).show();
-                    } }));
-        }
+import java.io.File;
+
+final class ArchiveSettings implements Runnable, View.OnAttachStateChangeListener {
+    private final Context context;
+    private final Ui.ToggleRow schedule;
+    private final Ui.NavRow frequency;
+    private final Ui.NavRow scope;
+    private final Ui.NavRow resigned;
+    private final Ui.NavRow profiles;
+    private final Ui.NavRow notifications;
+    private int minutes = ArchiveOptions.DEFAULT_MINUTES;
+    private String revision;
+    private String messageRevision;
+    private boolean loading;
+    private boolean saving;
+
+    static void add(Context context, LinearLayout parent, Ui.NavRow notifications) {
+        new ArchiveSettings(context, parent, notifications);
     }
-    private ArchiveSettings() { }
+
+    private ArchiveSettings(final Context context, LinearLayout parent, Ui.NavRow notifications) {
+        this.context = context;
+        this.notifications = notifications;
+        schedule = Ui.switchRow(context, "定时更新组织档案", "正在读取…", false, new Ui.OnToggle() {
+            @Override public void on(boolean enabled) { save(enabled, null); }
+        });
+        frequency = Ui.navRow(context, "自动更新频率", "正在读取…", Ui.ACCENT, new View.OnClickListener() {
+            @Override public void onClick(View view) { editFrequency(); }
+        });
+        Ui.setRowEnabled(schedule, false);
+        Ui.setRowEnabled(frequency, false);
+        scope = Ui.navRow(context, "立即刷新当前组织", "正在读取…", Ui.ACCENT, new View.OnClickListener() {
+            @Override public void onClick(View view) { requestRefresh(); }
+        });
+        resigned = Ui.navRow(context, "离职名单", "正在读取…", Ui.ACCENT, new View.OnClickListener() {
+            @Override public void onClick(View view) { ArchiveListPage.showResignedList(context); }
+        });
+        profiles = Ui.navRow(context, "全员档案", "正在读取…", Ui.ACCENT, new View.OnClickListener() {
+            @Override public void onClick(View view) { ArchiveListPage.showAllProfiles(context); }
+        });
+        parent.addView(schedule);
+        addRow(parent, frequency);
+        addRow(parent, scope);
+        if (Config.MODULE_PKG.equals(context.getPackageName())) {
+            addRow(parent, Ui.navRow(context, "档案来源应用", "选择当前查看的来源", Ui.ACCENT,
+                    new View.OnClickListener() {
+                        @Override public void onClick(View view) { chooseSource(); }
+                    }));
+        }
+        addRow(parent, resigned);
+        addRow(parent, profiles);
+        scope.addOnAttachStateChangeListener(this);
+    }
+
+    private void addRow(LinearLayout parent, View row) {
+        parent.addView(Ui.dividerRow(context));
+        parent.addView(row);
+    }
+
+    @Override public void onViewAttachedToWindow(View view) { refresh(); }
+    @Override public void onViewDetachedFromWindow(View view) { DataViews.MAIN.removeCallbacks(this); }
+
+    private void refresh() {
+        DataViews.MAIN.removeCallbacks(this);
+        if (scope.isAttachedToWindow()) DataViews.MAIN.post(this);
+    }
+
+    @Override public void run() {
+        if (!scope.isAttachedToWindow()) return;
+        DataViews.MAIN.postDelayed(this, 2000);
+        if (!scope.isShown() || loading || saving) return;
+        loading = true;
+        final String previous = revision;
+        final String previousMessages = messageRevision;
+        DataViews.IO.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    final ArchiveOptions options = ArchiveRuntime.options(context);
+                    final String label = AccountPaths.label(context);
+                    File archive = Config.notifarchive ? NotifArchive.resolveArchiveFile() : null;
+                    final String stamp = archive == null ? "" :
+                            archive.getAbsolutePath() + ":" + archive.lastModified() + ":" + archive.length();
+                    final String messages = stamp.equals(previousMessages) ? null :
+                            (Config.notifarchive ? "已启用 · " + NotifArchive.count() + " 条" : "未启用");
+                    File root = HistoricalArchiveScanner.resolveFilesDir(context);
+                    ArchiveScope current = ArchiveRuntime.current(context);
+                    final String next = HistoricalArchiveScanner.fingerprint(root, current);
+                    final HistoricalArchiveScanner.ScopedData counts = next.equals(previous) ? null :
+                            HistoricalArchiveScanner.load(root, current, HistoricalArchiveScanner.SCOPE_ALL);
+                    DataViews.MAIN.post(new Runnable() {
+                        @Override public void run() {
+                            loading = false;
+                            if (!scope.isAttachedToWindow() || saving) return;
+                            minutes = options.minutes;
+                            schedule.bind(options.enabled);
+                            Ui.setRowEnabled(schedule, Config.resign);
+                            Ui.setRowEnabled(frequency, Config.resign);
+                            Ui.textIfChanged(schedule.subtitle, Config.resign ? "仅在飞书运行时更新" : "请先在「功能」开启组织档案");
+                            Ui.textIfChanged(frequency.subtitle, minutes + " 分钟 · 默认 60 分钟");
+                            Ui.textIfChanged(scope.subtitle, label);
+                            if (messages != null) {
+                                messageRevision = stamp;
+                                Ui.textIfChanged(notifications.subtitle, messages);
+                            }
+                            if (counts == null) return;
+                            revision = next;
+                            Ui.textIfChanged(resigned.subtitle, HistoricalArchiveScanner.formatCountSubtitle(
+                                    counts.totalResignedCount, counts.currentResignedCount));
+                            Ui.textIfChanged(profiles.subtitle, HistoricalArchiveScanner.formatCountSubtitle(
+                                    counts.totalProfileCount, counts.currentProfileCount));
+                        }
+                    });
+                } catch (Exception failure) {
+                    DataViews.MAIN.post(new Runnable() {
+                        @Override public void run() {
+                            loading = false;
+                            if (scope.isAttachedToWindow()) Ui.textIfChanged(scope.subtitle, "读取失败，正在重试");
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void editFrequency() {
+        final EditText input = new EditText(context);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setSingleLine(true);
+        input.setText(String.valueOf(minutes));
+        input.selectAll();
+        final AlertDialog dialog = Ui.showDialog(new AlertDialog.Builder(context).setTitle("自动更新频率（分钟）")
+                .setView(input).setPositiveButton("保存", null).setNegativeButton("取消", null));
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                try {
+                    int value = Integer.parseInt(input.getText().toString());
+                    if (value < 1 || value > ArchiveOptions.MAX_MINUTES) throw new NumberFormatException();
+                    save(null, value);
+                    dialog.dismiss();
+                } catch (NumberFormatException invalid) { input.setError("请输入 1 至 10080 的整数"); }
+            }
+        });
+    }
+
+    private void save(final Boolean enabled, final Integer interval) {
+        saving = true;
+        Ui.setRowEnabled(schedule, false);
+        Ui.setRowEnabled(frequency, false);
+        ConfigSync.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    ArchiveOptions old = ArchiveRuntime.options(context);
+                    ArchiveRuntime.saveOptions(context, new ArchiveOptions(enabled == null ? old.enabled : enabled,
+                            interval == null ? old.minutes : interval));
+                } catch (Exception failure) {
+                    notifyResult("设置未同步，请重试");
+                } finally {
+                    DataViews.MAIN.post(new Runnable() {
+                        @Override public void run() { saving = false; refresh(); }
+                    });
+                }
+            }
+        });
+    }
+
+    private void notifyResult(final String message) {
+        DataViews.MAIN.post(new Runnable() {
+            @Override public void run() {
+                if (scope.isAttachedToWindow()) Toast.makeText(context, message, Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private void requestRefresh() {
+        ConfigSync.execute(new Runnable() {
+            @Override public void run() {
+                if (!Config.resign) notifyResult("请先在「功能」开启「组织档案」");
+                else if (ArchiveRuntime.current(context) == null) notifyResult("当前账号或企业尚未确认，请先登录并重启飞书");
+                else {
+                    ArchiveSync.requestRefresh(context);
+                    notifyResult("已请求刷新当前组织");
+                }
+            }
+        });
+    }
+
+    private void chooseSource() {
+        ConfigSync.execute(new Runnable() {
+            @Override public void run() {
+                final File root = context.getFilesDir();
+                final String[] sources = ArchiveScopeStore.sources(root);
+                if (sources.length == 0) { notifyResult("请先打开飞书同步当前范围"); return; }
+                DataViews.MAIN.post(new Runnable() {
+                    @Override public void run() {
+                        if (!scope.isAttachedToWindow()) return;
+                        Ui.showDialog(new AlertDialog.Builder(context).setTitle("档案来源").setItems(sources,
+                                new android.content.DialogInterface.OnClickListener() {
+                            @Override public void onClick(android.content.DialogInterface dialog, final int index) {
+                                ConfigSync.execute(new Runnable() {
+                                    @Override public void run() {
+                                        try { ArchiveScopeStore.select(root, sources[index]); }
+                                        catch (Exception failure) { notifyResult("切换失败"); }
+                                    }
+                                });
+                            }
+                        }));
+                    }
+                });
+            }
+        });
+    }
 }

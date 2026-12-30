@@ -84,8 +84,8 @@ public final class Api102BackendRegressionTest {
                 "api102 ModuleBuild.VERSION carries -api102 suffix: " + ModuleBuild.VERSION);
         check(ModuleBuild.VERSION_CODE > 1000,
                 "api102 ModuleBuild.VERSION_CODE is 1000+base: " + ModuleBuild.VERSION_CODE);
-        check(DataViews.UPDATE_MIRRORS[0].endsWith("/version-api102.json"),
-                "api102 DataViews.UPDATE_MIRRORS routes to version-api102.json");
+        check(UpdateChecker.UPDATE_MIRRORS[0].endsWith("/version-api102.json"),
+                "api102 UpdateChecker.UPDATE_MIRRORS routes to version-api102.json");
 
         // 2. Attach fake XposedInterface framework to real FeishuKitModule
         final Map<Executable, RecordedHook> installed = new HashMap<Executable, RecordedHook>();

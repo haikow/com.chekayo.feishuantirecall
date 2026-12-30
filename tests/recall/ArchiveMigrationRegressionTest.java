@@ -881,10 +881,10 @@ public final class ArchiveMigrationRegressionTest {
                 "cold-started host consumes pending open-profile request cleanly");
 
         // 4. Contributor acknowledgment check
-        String settingsSrc = Config.read(new File("app/src/main/java/com/chekayo/feishuantirecall/SettingsPanel.java"));
+        String aboutSrc = Config.read(new File("app/src/main/java/com/chekayo/feishuantirecall/AboutPage.java"));
         String readme = Config.read(new File("README.md"));
-        check(settingsSrc.contains("\"a251231\"") && readme.contains("[@a251231](https://github.com/a251231)"),
-                "today's merged contributor @a251231 is credited in both SettingsPanel and README");
+        check(aboutSrc.contains("\"a251231\"") && readme.contains("[@a251231](https://github.com/a251231)"),
+                "today's merged contributor @a251231 is credited in both AboutPage and README");
     }
 
     public static final class FakePbChatter {

@@ -11,7 +11,6 @@ import java.util.regex.Pattern;
 
 import org.json.JSONObject;
 import android.content.Context;
-import android.content.Intent;
 import android.os.Bundle;
 
 /**
@@ -60,9 +59,6 @@ public class Config {
 
     // 由 AntiRecall.startNative / LauncherActivity / SettingsPanel 调 setFilesDir 初始化(按当前目标包, 国内/国际版自适应)。
     static volatile File cfgFile;
-    private static final android.os.Handler MAIN = createMainHandler();
-    private static boolean broadcastPending;
-    private static boolean polling;
     private static JSONObject pendingEdits;
     private static volatile String syncError = "";
     static final String MODULE_PKG = "com.chekayo.feishuantirecall";
@@ -70,11 +66,6 @@ public class Config {
     private static final int MAX_KNOWN_HOSTS = 32;
     private static final Set<String> KNOWN_HOSTS = new LinkedHashSet<String>();
     private static File knownHostsLoadedFrom;
-
-    private static android.os.Handler createMainHandler() {
-        try { return new android.os.Handler(android.os.Looper.getMainLooper()); }
-        catch (Throwable ignored) { return null; }
-    }
 
     private static JSONObject pendingEditsObj() {
         if (pendingEdits == null) pendingEdits = new JSONObject();
@@ -188,99 +179,24 @@ public class Config {
         } catch (Throwable t) { return null; }
     }
 
-    /** 生成完整配置快照，供导出、剪贴板复制和跨进程同步使用。 */
-    public static synchronized String snapshot() {
-        try {
-            JSONObject o = new JSONObject();
-            o.put("schema", 1);
-            o.put("updatedAt", updatedAt);
-            o.put("antirecall", antirecall); o.put("resign", resign); o.put("antiread", antiread);
-            o.put("diaglog", diaglog); o.put("keepkicked", keepkicked); o.put("leavenotify", leavenotify);
-            o.put("notifarchive", notifarchive); o.put("dewatermark", dewatermark);
-            o.put("downloadunlock", downloadunlock); o.put("restrictunlock", restrictunlock); o.put("pubdownload", pubdownload);
-            o.put("screenshotnoaudit", screenshotnoaudit); o.put("forcescreenshot", forcescreenshot); o.put("noauditall", noauditall);
-            o.put("pubdownloadSubdir", pubdownloadSubdir); o.put("updatebanner", updatebanner); o.put("dismissedUpc", dismissedUpc);
-            o.put("showRecallHint", showRecallHint);
-            o.put("recallDisplayMode", recallDisplayMode);
-            o.put("recallBorderColor", recallBorderColor);
-            o.put("recallHintText", recallHintText);
-            o.put("blockaipeek", blockaipeek);
-            o.put("blockrelatedknowledge", blockrelatedknowledge);
-            o.put("messageTimeAlways", messageTimeAlways);
-            o.put("messageTimeFormatting", messageTimeFormatting);
-            o.put("messageTimePattern", messageTimePattern);
-            return o.toString();
-        } catch (Throwable t) { return "{}"; }
+    static synchronized JSONObject values() {
+        return SettingsCodec.values(updatedAt);
     }
 
-    private static JSONObject mergedSettings(JSONObject patch) throws Exception {
-        JSONObject current = new JSONObject(snapshot());
-        boolean changed = false;
-        Iterator<String> keys = patch.keys();
-        while (keys.hasNext()) {
-            String key = keys.next();
-            if ("schema".equals(key) || "updatedAt".equals(key) || !current.has(key)) continue;
-            Object old = current.get(key);
-            Object value = patch.get(key);
-            if (!(old instanceof Boolean && value instanceof Boolean)
-                    && !(old instanceof String && value instanceof String)
-                    && !(old instanceof Number && value instanceof Number
-                    && ((Number) value).doubleValue() == ((Number) value).intValue())) {
-                throw new IllegalArgumentException("配置项类型无效：" + key);
-            }
-            current.put(key, value);
-            changed = true;
-        }
-        if (!changed) throw new IllegalArgumentException("没有有效配置项");
-        current.put("updatedAt", Math.max(System.currentTimeMillis(), updatedAt + 1));
-        return current;
+    public static synchronized String snapshot() {
+        return values().toString();
     }
 
     static synchronized void validateBackup(JSONObject settings) throws Exception {
-        JSONObject merged = mergedSettings(settings);
-        Iterator<String> keys = merged.keys();
-        while (keys.hasNext()) {
-            String key = keys.next();
-            if (!"updatedAt".equals(key) && !"schema".equals(key) && !settings.has(key))
-                throw new IllegalArgumentException("备份缺少配置项：" + key);
-        }
-    }
-
-    private static void applyFields(JSONObject o) {
-        antirecall = o.optBoolean("antirecall", true);
-        resign = o.optBoolean("resign", false);
-        antiread = o.optBoolean("antiread", false);
-        diaglog = o.optBoolean("diaglog", false);
-        keepkicked = o.optBoolean("keepkicked", false);
-        leavenotify = o.optBoolean("leavenotify", false);
-        notifarchive = o.optBoolean("notifarchive", false);
-        dewatermark = o.optBoolean("dewatermark", false);
-        downloadunlock = o.optBoolean("downloadunlock", false);
-        restrictunlock = o.optBoolean("restrictunlock", false);
-        pubdownload = o.optBoolean("pubdownload", false);
-        screenshotnoaudit = o.optBoolean("screenshotnoaudit", false);
-        forcescreenshot = o.optBoolean("forcescreenshot", false);
-        noauditall = o.optBoolean("noauditall", false);
-        pubdownloadSubdir = sanitizeSubdir(o.optString("pubdownloadSubdir", "Lark"));
-        updatebanner = o.optBoolean("updatebanner", true);
-        dismissedUpc = o.optInt("dismissedUpc", 0);
-        showRecallHint = o.optBoolean("showRecallHint", true);
-        recallDisplayMode = sanitizeRecallDisplayMode(o.optInt("recallDisplayMode", RECALL_MODE_COLOR));
-        recallBorderColor = sanitizeRecallBorderColor(o.optString("recallBorderColor", DEFAULT_RECALL_BORDER_COLOR));
-        recallHintText = sanitizeRecallHint(o.optString("recallHintText", "撤回了一条消息"));
-        blockaipeek = o.optBoolean("blockaipeek", true);
-        blockrelatedknowledge = o.optBoolean("blockrelatedknowledge", true);
-        messageTimeAlways = o.optBoolean("messageTimeAlways", false);
-        messageTimeFormatting = o.optBoolean("messageTimeFormatting", false);
-        messageTimePattern = sanitizeTimePattern(o.optString("messageTimePattern", MessageTimeFormat.DEFAULT));
+        SettingsCodec.validateBackup(settings, updatedAt);
     }
 
     private static void persistSettings(JSONObject settings) throws Exception {
-        JSONObject previous = new JSONObject(snapshot());
+        JSONObject previous = values();
         updatedAt = settings.getLong("updatedAt");
-        applyFields(settings);
+        SettingsCodec.applyFields(settings);
         if (!save()) {
-            applyFields(previous);
+            SettingsCodec.applyFields(previous);
             updatedAt = previous.getLong("updatedAt");
             throw new java.io.IOException("配置未保存");
         }
@@ -311,7 +227,7 @@ public class Config {
         clearPendingEdits();
         notifyHooks();
         publishChanges(new JSONObject(snapshot()));
-        if (c != null && MODULE_PKG.equals(c.getPackageName())) sendTo(c, MODULE_PKG);
+        if (c != null && MODULE_PKG.equals(c.getPackageName())) ConfigSync.sendTo(c, MODULE_PKG);
     }
 
     /** 本地 updatedAt（供同步协议判断谁更新）。 */
@@ -327,20 +243,14 @@ public class Config {
 
     public static synchronized void load() {
         try {
-            if (cfgFile != null && cfgFile.exists()) {
-                JSONObject o = new JSONObject(read(cfgFile));
-                updatedAt = o.optLong("updatedAt", 0);
-                // 旧版文件无 updatedAt：用文件 mtime 兜底，避免被模块侧"更新时间戳"误杀
-                if (updatedAt <= 0) {
-                    long m = cfgFile.lastModified();
-                    if (m > 0) updatedAt = m;
-                }
-                applyFields(o);
-                notifyHooks();
-            } else {
-                // 首次无本地文件：不立刻 save（多进程会互相覆盖成默认值）。由 sync 对齐后再落盘。
-            }
-        } catch (Throwable ignored) {}
+            JSONObject settings = SettingsStore.read(cfgFile);
+            if (settings == null) return;
+            updatedAt = settings.optLong("updatedAt", 0);
+            SettingsCodec.applyFields(settings);
+            notifyHooks();
+        } catch (Exception failure) {
+            android.util.Log.w("FeishuKit", "读取配置失败", failure);
+        }
     }
 
     /** 修改单个布尔配置并立即持久化、广播同步。值未变则不写不广播。 */
@@ -348,10 +258,10 @@ public class Config {
         if (!edit(key, value)) throw new IllegalStateException("开关未保存");
     }
 
-    private static boolean edit(String key, Object value) {
+    static synchronized boolean edit(String key, Object value) {
         try {
             prepareEdit();
-            if (value.equals(new JSONObject(snapshot()).opt(key))) return true;
+            if (value.equals(values().opt(key))) return true;
             commitEdit(new JSONObject().put(key, value));
             return true;
         } catch (Exception failure) {
@@ -395,44 +305,7 @@ public class Config {
         return s;
     }
 
-    private static synchronized void broadcast() {
-        if (MAIN == null || broadcastPending) return;
-        broadcastPending = true;
-        MAIN.postDelayed(new Runnable() {
-            @Override public void run() {
-                synchronized (Config.class) { broadcastPending = false; }
-                Context c = appContext;
-                if (c == null) return;
-                String self = c.getPackageName();
-                for (String pkg : knownHostPackages()) {
-                    if (!pkg.equals(self)) sendTo(c, pkg);
-                }
-            }
-        }, 100);
-    }
-
-    private static void sendTo(Context c, String pkg) {
-        try {
-            Intent i = new Intent(ACTION_SYNC);
-            i.setPackage(pkg);
-            c.sendBroadcast(i);
-        } catch (Throwable ignored) {}
-    }
-
-    private static final java.util.concurrent.ScheduledExecutorService SYNC_WORKER =
-            java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
-    private static final java.util.concurrent.atomic.AtomicBoolean syncQueued =
-            new java.util.concurrent.atomic.AtomicBoolean();
-
-    static void requestSync() {
-        if (!syncQueued.compareAndSet(false, true)) return;
-        SYNC_WORKER.execute(new Runnable() {
-            @Override public void run() {
-                try { syncWithProvider(); }
-                finally { syncQueued.set(false); }
-            }
-        });
-    }
+    static void requestSync() { ConfigSync.requestSync(); }
 
     /** 打开面板时：读本地 + 与模块权威源对齐。不在此 broadcast（用户改开关才广播）。 */
     public static synchronized void loadAndAnnounce() {
@@ -495,14 +368,14 @@ public class Config {
     }
 
     private static void commitEdit(JSONObject patch) throws Exception {
-        persistSettings(mergedSettings(patch));
+        persistSettings(SettingsCodec.merge(patch, updatedAt));
         publishChanges(patch);
     }
 
     private static void publishChanges(JSONObject patch) throws Exception {
         Context context = appContext;
         if (context == null || MODULE_PKG.equals(context.getPackageName())) {
-            broadcast();
+            ConfigSync.broadcast(appContext);
             return;
         }
         JSONObject current = new JSONObject(snapshot());
@@ -525,9 +398,9 @@ public class Config {
     /** Provider 内串行合并单项改动，避免两个进程的旧快照互相覆盖。 */
     static synchronized String applyPatch(String json) throws Exception {
         load();
-        persistSettings(mergedSettings(new JSONObject(json)));
-        broadcast();
-        if (appContext != null) sendTo(appContext, MODULE_PKG);
+        persistSettings(SettingsCodec.merge(new JSONObject(json), updatedAt));
+        ConfigSync.broadcast(appContext);
+        if (appContext != null) ConfigSync.sendTo(appContext, MODULE_PKG);
         return snapshot();
     }
 
@@ -570,13 +443,7 @@ public class Config {
     }
 
     /** 广播被系统拦截时的补偿通道，不在 UI 线程轮询。 */
-    static synchronized void startPolling() {
-        if (polling || appContext == null || MODULE_PKG.equals(appContext.getPackageName())) return;
-        polling = true;
-        SYNC_WORKER.scheduleWithFixedDelay(new Runnable() {
-            @Override public void run() { syncWithProvider(); }
-        }, 2, 10, java.util.concurrent.TimeUnit.SECONDS);
-    }
+    static void startPolling() { ConfigSync.startPolling(appContext); }
 
     static String syncError() { return syncError; }
 
@@ -594,16 +461,7 @@ public class Config {
     }
 
     static synchronized boolean save() {
-        try {
-            if (cfgFile == null) return false;
-            String data = snapshot();
-            if ("{}".equals(data)) return false;
-            write(cfgFile, data);
-            return true;
-        } catch (Exception failure) {
-            android.util.Log.w("FeishuKit", "配置写入失败", failure);
-            return false;
-        }
+        return SettingsStore.save(cfgFile, snapshot());
     }
 
     static String read(File f) throws Exception {

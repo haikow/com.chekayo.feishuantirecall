@@ -17,7 +17,6 @@ public class LauncherActivity extends Activity {
     private SettingsPanel.Tabs tabs;
 
     private android.content.BroadcastReceiver configReceiver;
-    private FrameLayout host;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     private boolean resumed;
     private boolean skipNextResumeRefresh;
@@ -30,7 +29,10 @@ public class LauncherActivity extends Activity {
     private final Runnable pullArchives = new Runnable() {
         @Override public void run() {
             if (!resumed) return;
-            ArchiveSync.requestPull(LauncherActivity.this);
+            final android.content.Context app = getApplicationContext();
+            ConfigSync.execute(new Runnable() {
+                @Override public void run() { ArchiveSync.requestPull(app); }
+            });
             archivePullAttempt++;
             if (archivePullAttempt < 3) ui.postDelayed(this, archivePullAttempt == 1 ? 2000 : 5000);
         }
@@ -45,7 +47,6 @@ public class LauncherActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 23) getWindow().getDecorView().setSystemUiVisibility(
                 Ui.isNight(this) ? 0 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
                         | (Build.VERSION.SDK_INT >= 26 ? View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0));
-        Config.setFilesDir(getFilesDir());
         Config.setContext(this);
         configReceiver = new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context c, Intent i) {
@@ -62,7 +63,7 @@ public class LauncherActivity extends Activity {
         }
         DepartureBanner.install(getApplication());
 
-        host = new FrameLayout(this);
+        FrameLayout host = new FrameLayout(this);
         host.setBackgroundColor(Ui.bg(this));
         if (Build.VERSION.SDK_INT >= 20) {
             host.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
@@ -134,17 +135,12 @@ public class LauncherActivity extends Activity {
     }
 
     private void refreshPage() {
-        // 从系统设置或配置同步返回后刷新界面，保持当前页签
-        if (host == null) return;
-        tabs.invalidate();
-        View page = SettingsPanel.buildStandalonePage(this, tabs);
-        host.removeAllViews();
-        host.addView(page, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        tabs.reload(this);
     }
 
     @Override
     protected void onDestroy() {
+        tabs.close();
         ui.removeCallbacks(refresh);
         ui.removeCallbacks(pullArchives);
         if (configReceiver != null) {

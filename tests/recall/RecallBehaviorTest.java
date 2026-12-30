@@ -4,8 +4,10 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -42,7 +44,9 @@ public final class RecallBehaviorTest {
     }
 
     static void deleteTree(File f) {
-        if (f == null || !f.exists()) return;
+        if (f == null) return;
+        if (Files.isSymbolicLink(f.toPath())) { f.delete(); return; }
+        if (!f.exists()) return;
         File[] children = f.listFiles();
         if (children != null) {
             for (File c : children) deleteTree(c);
@@ -202,7 +206,7 @@ public final class RecallBehaviorTest {
         Method extractValidated = DataMigration.class.getDeclaredMethod(
                 "extractValidated", java.io.InputStream.class, File.class);
         extractValidated.setAccessible(true);
-        File root = new File("build/migration-test-" + System.nanoTime());
+        File root = Files.createTempDirectory("feishukit-migration-test-").toFile();
         File stage = new File(root, "stage");
         stage.mkdirs();
         try {
@@ -234,7 +238,7 @@ public final class RecallBehaviorTest {
     }
 
     private static void testBackupRoundTrip() throws Exception {
-        File root = new File("build/backup-test-" + System.nanoTime());
+        File root = Files.createTempDirectory("feishukit-backup-test-").toFile();
         File source = new File(root, "source");
         File stage = new File(root, "stage");
         File target = new File(root, "target");
@@ -277,7 +281,7 @@ public final class RecallBehaviorTest {
     }
 
     private static void testSettingsImport() throws Exception {
-        File root = new File("build/settings-test-" + System.nanoTime());
+        File root = Files.createTempDirectory("feishukit-settings-test-").toFile();
         File previousFile = Config.cfgFile;
         try {
             Config.setFilesDir(root);
@@ -304,7 +308,7 @@ public final class RecallBehaviorTest {
     }
 
     private static void testDiagTruncateUtf8Safety() throws Exception {
-        File dir = new File("build/diag-utf8-test-" + System.nanoTime());
+        File dir = Files.createTempDirectory("feishukit-diag-utf8-test-").toFile();
         dir.mkdirs();
         File prevFile = Diag.FILE;
         try {
@@ -355,7 +359,7 @@ public final class RecallBehaviorTest {
 
     public static void main(String[] args) throws Throwable {
         testArchiveDateAcrossYears();
-        File markerDirectory = new File("build/recall-mark-test-" + System.nanoTime());
+        File markerDirectory = Files.createTempDirectory("feishukit-recall-mark-test-").toFile();
         try {
             RecallMessages.markerStore = newDiskStore(markerDirectory);
             final int[] accountReads = {0};
@@ -562,6 +566,9 @@ public final class RecallBehaviorTest {
             testProfileSanitizationAndClassification();
             testSettingsImport();
             testBackupRoundTrip();
+            testLocalDataStoreSummaryAndClear();
+            testLocalDataStoreRetention();
+            testStagedRestorePreviewCommitAndDiscard();
 
             System.out.println("PASS: " + checks + " Java recall checks");
         } finally {
@@ -661,5 +668,280 @@ public final class RecallBehaviorTest {
                 "legacy entry without chatter_type or detail stays on disk and out of colleague views");
         check(ProfileBulk.hasColleagueEvidence(humanNoV3) && ProfileBulk.hasColleagueEvidence(legacyEmpId),
                 "verified human and legacy records with work details remain visible");
+    }
+
+    private static boolean hasTempRestoreDir(File dir) {
+        File[] children = dir.listFiles();
+        if (children == null) return false;
+        for (File child : children) {
+            if (child.getName().startsWith("restore-")) return true;
+        }
+        return false;
+    }
+
+    private static void populateManagedFixture(File root) throws Exception {
+        Config.write(new File(root, "fucklark_cfg.json"), Config.snapshot());
+        Config.write(new File(root, "archive_options.json"), "{\"enabled\":false,\"minutes\":60}");
+        Config.write(new File(root, "block_log.json"), "[]");
+        Config.write(new File(root, "notif_archive.txt"), "notif-legacy\n");
+        Config.write(new File(root, "leave_log.txt"), "leave-legacy\n");
+        Config.write(new File(root, "kicked_100.txt"), "kicked-legacy\n");
+        Config.write(new File(root, "accounts/1001/notif_archive.txt"), "notif-acc\n");
+        Config.write(new File(root, "accounts/1001/leave_log.txt"), "leave-acc\n");
+        Config.write(new File(root, "accounts/1001/kicked_200.txt"), "kicked-acc\n");
+        Config.write(new File(root, "recall_marks/1001.marks"), "50:1\n");
+        Config.write(new File(root, "resign_tracker/profiles.json"), "{}");
+        Config.write(new File(root, "accounts/1001/resign_tracker/resigned_all.json"), "{}");
+        Config.write(new File(root, "archive_v2/com.ss.android.lark/accounts/1001/tenants/9001/profiles.json"), "{}");
+        Config.write(new File(root, "archive_v2/com.ss.android.lark/history_snapshot/history_resigned.json"), "{}");
+        Config.write(new File(root, "fucklark_log.txt"), "diag-line\n");
+        Config.write(new File(root, "host_secret.db"), "keep-host-file");
+        Config.write(new File(root, "accounts/1001/unknown.txt"), "keep-unknown-acc");
+        Config.write(new File(root, "random_dir/keep.txt"), "keep-random");
+    }
+
+    private static void testLocalDataStoreSummaryAndClear() throws Exception {
+        File base = Files.createTempDirectory("feishukit-local-store-test-").toFile();
+        File root = new File(base, "files");
+        File outside = new File(base, "outside");
+        try {
+            populateManagedFixture(root);
+            Config.write(new File(outside, "target.txt"), "outside-secret");
+            File outsideDir = new File(outside, "ext_acc");
+            Config.write(new File(outsideDir, "notif_archive.txt"), "outside-notif");
+            boolean fileLinkCreated = false;
+            boolean dirLinkCreated = false;
+            try {
+                Files.createSymbolicLink(new File(root, "kicked_link.txt").toPath(), new File(outside, "target.txt").toPath().toAbsolutePath());
+                fileLinkCreated = true;
+            } catch (Throwable ignored) {}
+            try {
+                Files.createSymbolicLink(new File(root, "accounts/2002").toPath(), outsideDir.toPath().toAbsolutePath());
+                dirLinkCreated = true;
+            } catch (Throwable ignored) {}
+
+            LocalDataStore.StorageSummary summary = LocalDataStore.inspect(root);
+            check(summary.get(LocalDataStore.Category.CONFIG).fileCount == 2, "config count matches");
+            check(summary.get(LocalDataStore.Category.RECORDS).fileCount == 8, "records count matches");
+            check(summary.get(LocalDataStore.Category.ARCHIVES).fileCount == 4, "archives count matches");
+            check(summary.get(LocalDataStore.Category.DIAGNOSTICS).fileCount == 1, "diagnostics count matches");
+            check(summary.totalFiles == 15, "summary excludes unknown files and symlinks");
+            check(summary.retentionDays == LocalDataStore.RETENTION_FOREVER, "default retention is forever");
+
+            boolean configProtected = false;
+            try {
+                LocalDataStore.clearConfirmed(root, summary, LocalDataStore.Category.CONFIG);
+            } catch (IllegalArgumentException expected) {
+                configProtected = true;
+            }
+            check(configProtected && new File(root, "fucklark_cfg.json").isFile(), "config category cannot be cleared");
+
+            LocalDataStore.CleanupResult diagRes = LocalDataStore.clearConfirmed(root, summary, LocalDataStore.Category.DIAGNOSTICS);
+            check(diagRes.deletedFiles == 1 && diagRes.failedFiles == 0 && !new File(root, "fucklark_log.txt").exists(),
+                    "diagnostics category cleared");
+
+            LocalDataStore.CleanupResult recRes = LocalDataStore.clearConfirmed(root, summary, LocalDataStore.Category.RECORDS);
+            check(recRes.deletedFiles == 8 && recRes.failedFiles == 0
+                    && !new File(root, "accounts/1001/notif_archive.txt").exists()
+                    && !new File(root, "recall_marks/1001.marks").exists(), "records category cleared");
+            check(new File(root, "accounts/1001/resign_tracker/resigned_all.json").isFile(),
+                    "clearing records preserves archives");
+
+            LocalDataStore.CleanupResult archRes = LocalDataStore.clearConfirmed(root, summary, LocalDataStore.Category.ARCHIVES);
+            check(archRes.deletedFiles == 4 && archRes.failedFiles == 0
+                    && !new File(root, "archive_v2/com.ss.android.lark/accounts/1001/tenants/9001/profiles.json").exists(),
+                    "archives category cleared");
+
+            check(new File(root, "fucklark_cfg.json").isFile()
+                    && new File(root, "archive_options.json").isFile()
+                    && new File(root, "host_secret.db").isFile()
+                    && new File(root, "accounts/1001/unknown.txt").isFile()
+                    && new File(root, "random_dir/keep.txt").isFile(),
+                    "category clears preserve config and unknown files");
+
+            File bulk = new File(base, "bulk");
+            populateManagedFixture(bulk);
+            LocalDataStore.CleanupResult allRes = LocalDataStore.clearConfirmed(bulk, LocalDataStore.inspect(bulk), null);
+            check(allRes.deletedFiles == 13 && allRes.failedFiles == 0, "bulk cleanup deletes records, archives, diagnostics");
+            check(new File(bulk, "fucklark_cfg.json").isFile()
+                    && new File(bulk, "archive_options.json").isFile()
+                    && new File(bulk, "host_secret.db").isFile()
+                    && new File(bulk, "accounts/1001/unknown.txt").isFile()
+                    && new File(bulk, "random_dir/keep.txt").isFile(),
+                    "bulk cleanup preserves config and unknown files");
+            if (fileLinkCreated) {
+                check(new File(outside, "target.txt").isFile(), "symlink file target untouched");
+            }
+            if (dirLinkCreated) {
+                check(new File(outsideDir, "notif_archive.txt").isFile(), "symlink directory target untouched");
+                byte[] archive = buildZip("manifest.json", "{\"format\":2}", "accounts/2002/leave_log.txt", "test");
+                boolean refused = false;
+                try { DataMigration.prepareRestore(new ByteArrayInputStream(archive), root); }
+                catch (IOException expected) { refused = true; }
+                check(refused && !hasTempRestoreDir(root), "restore rejects a symlink in target parents");
+            }
+        } finally {
+            deleteTree(base);
+        }
+    }
+
+    private static void testLocalDataStoreRetention() throws Exception {
+        File root = Files.createTempDirectory("feishukit-retention-test-").toFile();
+        try {
+            long now = System.currentTimeMillis();
+            long oldTime = now - 40L * 86_400_000L;
+            long freshTime = now - 2L * 86_400_000L;
+
+            File cfg = new File(root, "fucklark_cfg.json");
+            File oldLeave = new File(root, "leave_log.txt");
+            File oldNotif = new File(root, "accounts/1001/notif_archive.txt");
+            File oldMarks = new File(root, "recall_marks/1001.marks");
+            File oldDiag = new File(root, "fucklark_log.txt");
+            File oldArchive = new File(root, "resign_tracker/profiles.json");
+            File oldScopedArchive = new File(root, "archive_v2/com.ss.android.lark/accounts/1001/tenants/9001/profiles.json");
+            File oldUnknown = new File(root, "host_old.db");
+            File freshBlock = new File(root, "block_log.json");
+
+            Config.write(cfg, Config.snapshot());
+            Config.write(oldLeave, "old-leave");
+            Config.write(oldNotif, "old-notif");
+            Config.write(oldMarks, "50:1\n");
+            Config.write(oldDiag, "old-diag");
+            Config.write(oldArchive, "{}");
+            Config.write(oldScopedArchive, "{}");
+            Config.write(oldUnknown, "old-unknown");
+            Config.write(freshBlock, "[]");
+
+            for (File f : new File[]{cfg, oldLeave, oldNotif, oldMarks, oldDiag, oldArchive, oldScopedArchive, oldUnknown}) {
+                check(f.setLastModified(oldTime), "set old mtime " + f.getName());
+            }
+            check(freshBlock.setLastModified(freshTime), "set fresh mtime");
+
+            LocalDataStore.CleanupResult foreverRes = LocalDataStore.enforceRetention(root);
+            check(foreverRes.deletedFiles == 0 && oldLeave.isFile() && oldDiag.isFile(),
+                    "forever retention deletes nothing");
+
+            boolean invalidRejected = false;
+            try {
+                LocalDataStore.setRetentionDays(root, 15);
+            } catch (IllegalArgumentException expected) {
+                invalidRejected = true;
+            }
+            check(invalidRejected && LocalDataStore.getRetentionDays(root) == LocalDataStore.RETENTION_FOREVER,
+                    "invalid retention days rejected");
+
+            LocalDataStore.setRetentionDays(root, LocalDataStore.RETENTION_30_DAYS);
+            check(!DataMigration.allowed(LocalDataStore.RETENTION_CONFIG_PATH),
+                    "backup cannot change this device's deletion policy");
+            check(LocalDataStore.getRetentionDays(root) == LocalDataStore.RETENTION_30_DAYS, "retention days persisted");
+
+            LocalDataStore.CleanupResult enforced = LocalDataStore.enforceRetention(root);
+            check(enforced.deletedFiles == 4 && enforced.failedFiles == 0, "retention deletes expired records and diagnostics");
+            check(!oldLeave.exists() && !oldNotif.exists() && !oldMarks.exists() && !oldDiag.exists(),
+                    "expired records and diagnostics deleted");
+            check(freshBlock.isFile(), "fresh record preserved");
+            check(oldArchive.isFile() && oldScopedArchive.isFile(), "archives never auto deleted by retention");
+            check(cfg.isFile() && new File(root, LocalDataStore.RETENTION_CONFIG_PATH).isFile() && oldUnknown.isFile(),
+                    "config, retention setting, and unknown file preserved");
+
+            Config.write(new File(root, LocalDataStore.RETENTION_CONFIG_PATH), "{broken");
+            check(LocalDataStore.getRetentionDays(root) == LocalDataStore.RETENTION_FOREVER,
+                    "corrupted retention file falls back to forever");
+        } finally {
+            deleteTree(root);
+        }
+    }
+
+    private static void testStagedRestorePreviewCommitAndDiscard() throws Exception {
+        File base = Files.createTempDirectory("feishukit-staged-restore-test-").toFile();
+        File source = new File(base, "source");
+        File target = new File(base, "target");
+        try {
+            Config.write(new File(source, "fucklark_cfg.json"), Config.snapshot());
+            Config.write(new File(source, "leave_log.txt"), "backup-leave");
+            Config.write(new File(source, "notif_archive.txt"), "backup-notif");
+            Config.write(new File(source, "resign_tracker/profiles.json"), "{\"1001\":{\"name\":\"测试\"}}");
+
+            ByteArrayOutputStream zipBytes = new ByteArrayOutputStream();
+            DataMigration.writeBackup(zipBytes, DataMigration.collect(source), "com.ss.android.lark");
+            byte[] archive = zipBytes.toByteArray();
+
+            Config.write(new File(target, "leave_log.txt"), "existing-leave");
+            Config.write(new File(target, "host_keep.txt"), "keep-me");
+
+            DataMigration.StagedRestore preview = DataMigration.prepareRestore(new ByteArrayInputStream(archive), target);
+            check(preview.format == 2 && ModuleBuild.VERSION.equals(preview.moduleVersion), "staged preview reports version");
+            check("com.ss.android.lark".equals(preview.sourcePackage) && preview.createdAt > 0, "staged preview reports source and date");
+            check(preview.dataFileCount == 4 && preview.totalBytes > 0, "staged preview reports count and size");
+            check(preview.overwriteCount == 1 && preview.newFileCount == 3, "staged preview reports overwrite scope");
+            check(preview.stageDir.isDirectory() && "existing-leave".equals(Config.read(new File(target, "leave_log.txt"))),
+                    "prepareRestore stages without touching target");
+
+            DataMigration.discardRestore(preview);
+            check(!preview.stageDir.exists() && !hasTempRestoreDir(target), "discard cleans temporary stage directory");
+            check("existing-leave".equals(Config.read(new File(target, "leave_log.txt"))), "discard preserves target");
+
+            boolean commitAfterDiscardBlocked = false;
+            try {
+                DataMigration.commitRestore(preview);
+            } catch (IOException expected) {
+                commitAfterDiscardBlocked = true;
+            }
+            check(commitAfterDiscardBlocked, "cannot commit after discard");
+
+            DataMigration.StagedRestore stale = DataMigration.prepareRestore(new ByteArrayInputStream(archive), target);
+            File arrived = new File(target, "notif_archive.txt");
+            Config.write(arrived, "arrived after preview");
+            boolean staleRejected = false;
+            try { DataMigration.commitRestore(stale); }
+            catch (IOException changed) { staleRejected = true; }
+            check(staleRejected && "arrived after preview".equals(Config.read(arrived))
+                    && !hasTempRestoreDir(target), "restore refuses new overwrites after preview");
+
+            DataMigration.StagedRestore toCommit = DataMigration.prepareRestore(new ByteArrayInputStream(archive), target);
+            int restored = DataMigration.commitRestore(toCommit);
+            check(restored == 4 && !toCommit.stageDir.exists() && !hasTempRestoreDir(target),
+                    "commitRestore applies staged files and cleans temp directory");
+            check("backup-leave".equals(Config.read(new File(target, "leave_log.txt")))
+                    && "backup-notif".equals(Config.read(new File(target, "notif_archive.txt")))
+                    && "keep-me".equals(Config.read(new File(target, "host_keep.txt")))
+                    && !new File(target, "manifest.json").exists(),
+                    "commitRestore overwrites target files without touching unknown files");
+
+            boolean doubleCommitBlocked = false;
+            try {
+                DataMigration.commitRestore(toCommit);
+            } catch (IOException expected) {
+                doubleCommitBlocked = true;
+            }
+            check(doubleCommitBlocked, "cannot commit twice");
+
+            LocalDataStore.StorageSummary before = LocalDataStore.inspect(target);
+            Config.write(arrived, "a much longer record added after the cleanup confirmation was opened");
+            File added = new File(target, "kicked_1234.txt");
+            Config.write(added, "new");
+            LocalDataStore.clearConfirmed(target, before, LocalDataStore.Category.RECORDS);
+            check(added.isFile() && arrived.isFile() && !new File(target, "leave_log.txt").exists(),
+                    "cleanup skips new and modified files outside the confirmed snapshot");
+
+            byte[][] invalidZips = new byte[][]{
+                buildZip("../escape.txt", "evil"),
+                buildZip("leave_log.txt", "no-manifest"),
+                buildZip("manifest.json", "{\"format\":99}", "leave_log.txt", "bad-format"),
+                buildZip("manifest.json", "{\"format\":2}", "resign_tracker/profiles.json", "{bad-json"),
+                buildZip("manifest.json", "{\"format\":2}")
+            };
+            for (int i = 0; i < invalidZips.length; i++) {
+                boolean failed = false;
+                try {
+                    DataMigration.prepareRestore(new ByteArrayInputStream(invalidZips[i]), target);
+                } catch (Exception expected) {
+                    failed = true;
+                }
+                check(failed && !hasTempRestoreDir(target), "invalid backup cleans temp stage #" + i);
+            }
+        } finally {
+            deleteTree(base);
+        }
     }
 }

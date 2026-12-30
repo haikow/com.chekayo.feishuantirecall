@@ -127,13 +127,41 @@ final class Ui {
 
     interface OnToggle { void on(boolean enabled) throws Exception; }
 
-    static View switchRow(Context c, String title, String sub, boolean checked, final OnToggle cb) {
+    static final class ToggleRow extends LinearLayout {
+        final Switch control;
+        TextView subtitle;
+        boolean binding;
+        boolean saving;
+
+        ToggleRow(Context context) {
+            super(context);
+            control = new Switch(context);
+        }
+
+        void bind(boolean value) {
+            if (saving || control.isChecked() == value) return;
+            binding = true;
+            try { control.setChecked(value); }
+            finally { binding = false; }
+        }
+
+        void saving(boolean active) {
+            saving = active;
+            control.setEnabled(!active && isEnabled());
+        }
+    }
+
+    static void textIfChanged(TextView view, String text) {
+        if (!android.text.TextUtils.equals(view.getText(), text)) view.setText(text);
+    }
+
+    static ToggleRow switchRow(Context c, String title, String sub, boolean checked, final OnToggle cb) {
         return switchRow(c, title, sub, checked, accent(c), cb);
     }
 
-    static View switchRow(Context c, String title, String sub, boolean checked, int accent,
+    static ToggleRow switchRow(Context c, String title, String sub, boolean checked, int accent,
                           final OnToggle cb) {
-        LinearLayout row = new LinearLayout(c);
+        final ToggleRow row = new ToggleRow(c);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setBackground(new android.graphics.drawable.RippleDrawable(
                 ColorStateList.valueOf(isNight(c) ? 0x223B9EFF : 0x163B9EFF),
@@ -152,6 +180,7 @@ final class Ui {
         texts.addView(tv);
         if (sub != null && !sub.isEmpty()) {
             TextView st = new TextView(c);
+            row.subtitle = st;
             st.setText(sub);
             st.setTextSize(13);
             st.setTextColor(subColor(c));
@@ -163,13 +192,13 @@ final class Ui {
         tlp.rightMargin = dp(c, 16);
         row.addView(texts, tlp);
 
-        final Switch sw = new Switch(c);
+        final Switch sw = row.control;
         sw.setContentDescription(title);
         sw.setChecked(checked);
         tintSwitch(sw, accent);
         sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                if (cb == null) return;
+                if (cb == null || row.binding) return;
                 try {
                     cb.on(isChecked);
                 } catch (Exception failure) {
@@ -193,11 +222,12 @@ final class Ui {
 
     /** 启用/禁用整行（含子开关与文字），用于父子配置项联动。 */
     static void setRowEnabled(View row, boolean enabled) {
-        if (row == null) return;
+        if (row == null || row.isEnabled() == enabled) return;
         row.setAlpha(enabled ? 1f : 0.45f);
         row.setEnabled(enabled);
         row.setClickable(enabled);
         setChildrenEnabled(row, enabled);
+        if (row instanceof ToggleRow && ((ToggleRow) row).saving) ((ToggleRow) row).saving(true);
     }
 
     private static void setChildrenEnabled(View v, boolean enabled) {

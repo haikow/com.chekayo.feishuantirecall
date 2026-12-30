@@ -81,7 +81,7 @@ final class DepartureBanner {
         LinearLayout row = buildRow(activity, events.size());
         TextView dismiss = (TextView) row.getChildAt(1);
         row.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
-            if (scope.sameSession(ArchiveRuntime.current(activity))) DataViews.showResignedList(activity);
+            if (scope.sameSession(ArchiveRuntime.current(activity))) ArchiveListPage.showResignedList(activity);
         } });
         dismiss.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
             remove(); IO.execute(new Runnable() { public void run() {
