@@ -1,11 +1,11 @@
 {
-  "versionCode": 1042,
-  "versionName": "1.8.20-api102",
-  "changelog": "· 修复多账号及历史企业档案归档迁移、筛选和兼容问题。\n· 提升飞书 8.x 组织架构、同事资料卡与消息时间显示的适配稳定性。\n· 修复消息速览与相关知识屏蔽、撤回消息描边，以及受限会话下载和复制功能。\n· 补充档案迁移、组织资料及消息显示回归测试。",
+  "versionCode": 1043,
+  "versionName": "1.8.21-api102",
+  "changelog": "· 重构「功能 / 记录 / 设置」三页签按需复用与后台异步读写，保留各页滚动位置并优化切换流畅度\n· 新增「设置 → 数据管理」分类存储统计、确认清理、记录与诊断保留期（永久 / 7 / 30 / 90 天）及备份恢复前覆盖范围预览与失败回滚\n· 收紧跨进程配置同步安全边界：移除旧导出广播接收器，广播仅通知刷新并统一经鉴权 Provider 读写，剪贴板导入支持按字段合并\n· 新装未配置时组织档案与定时更新默认关闭（保留已有设置），移除易导致启动入口失效的隐藏图标操作并补齐回归测试",
   "channel": "https://t.me/fucklark",
   "downloads": [
-    "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/42-1.8.20",
+    "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/43-1.8.21",
     "https://t.me/fucklark"
   ],
-  "download": "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/42-1.8.20"
+  "download": "https://github.com/haikow/com.chekayo.feishuantirecall/releases/tag/43-1.8.21"
 }
