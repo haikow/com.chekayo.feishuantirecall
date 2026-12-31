@@ -82,7 +82,7 @@ final class OrganizationApiCollector {
             @Override public void run() {
                 Config.load();
                 if (!Config.resign) {
-                    if (force) com.chekayo.feishuantirecall.Diag.w("组织采集刷新已跳过：离职同事统计开关未开启");
+                    if (force) com.chekayo.feishuantirecall.Diag.w("已跳过刷新：组织档案未开启");
                     return;
                 }
                 com.chekayo.feishuantirecall.ArchiveScope scope = com.chekayo.feishuantirecall.ArchiveRuntime.current(appContext);

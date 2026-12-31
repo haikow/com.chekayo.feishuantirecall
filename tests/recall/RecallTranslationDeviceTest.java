@@ -201,6 +201,38 @@ public final class RecallTranslationDeviceTest {
         resetRefresh();
     }
 
+    private static void checkSettingsRows(Context context) {
+        final int[] edits = {0};
+        Ui.ToggleRow row = Ui.switchRow(context, "测试开关", "测试说明", false, new Ui.OnToggle() {
+            @Override public void on(boolean enabled) { edits[0]++; }
+        });
+        row.bind(true);
+        row.bind(true);
+        check(row.control.isChecked() && edits[0] == 0, "binding does not write back to storage");
+        row.performClick();
+        check(!row.control.isChecked() && edits[0] == 1, "single user action produces one edit");
+        row.saving(true);
+        row.bind(true);
+        row.performClick();
+        check(!row.control.isChecked() && edits[0] == 1, "pending edit ignores stale refresh and extra tap");
+        row.saving(false);
+        row.bind(true);
+        check(row.control.isChecked() && edits[0] == 1, "failed edit restores source value silently");
+        Ui.setRowEnabled(row, false);
+        row.saving(true);
+        row.saving(false);
+        check(!row.control.isEnabled(), "save completion respects disabled parent");
+        android.os.Bundle state = new android.os.Bundle();
+        state.putInt("active_tab", 2);
+        state.putIntArray("tab_offsets", new int[] {12, 43, 64});
+        SettingsPanel.Tabs tabs = new SettingsPanel.Tabs(state);
+        android.os.Bundle result = new android.os.Bundle();
+        tabs.save(result);
+        check(result.getInt("active_tab") == 2 && java.util.Arrays.equals(
+                result.getIntArray("tab_offsets"), state.getIntArray("tab_offsets")), "retains tab while loading");
+        tabs.close();
+    }
+
     public static void main(String[] args) throws Throwable {
         if (args.length != 1 || !args[0].matches("/data/local/tmp/feishukit-translation-test-[a-f0-9]+"))
             throw new IllegalArgumentException("An isolated test directory is required");
@@ -208,6 +240,7 @@ public final class RecallTranslationDeviceTest {
         Class<?> activityThread = Class.forName("android.app.ActivityThread");
         Object thread = activityThread.getMethod("systemMain").invoke(null);
         final Context context = (Context) activityThread.getMethod("getSystemContext").invoke(thread);
+        checkSettingsRows(context);
         RecallMessages.markerStore = new RecallMarkStore(new java.io.File(args[0], "marks"));
         RecallMessages.applicationReady = true;
         RecallMessages.accountReader = new RecallMessages.AccountReader() {

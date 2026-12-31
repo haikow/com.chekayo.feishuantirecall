@@ -12,7 +12,7 @@ import android.widget.TextView;
 /**
  * 主页顶部更新横幅 —— 参考 XAuxiliary: 往宿主 MainActivity 内容区(android.R.id.content)顶部注入一条
  * 可点击 / 可关闭的横幅(LinearLayout: 文案占权重 + ✕ 关闭)。有新版时提示, 点击去更新, ✕ 记住忽略该版本。
- * 复用现有 version.json 检查(DataViews.UPDATE_MIRRORS)。开关 Config.updatebanner(默认开)。
+ * 复用现有 version.json 检查(UpdateChecker.UPDATE_MIRRORS)。开关 Config.updatebanner(默认开)。
  */
 public class UpdateBanner {
 
@@ -67,7 +67,7 @@ public class UpdateBanner {
     }
 
     static String fetch() {
-        for (String u : DataViews.UPDATE_MIRRORS) {
+        for (String u : UpdateChecker.UPDATE_MIRRORS) {
             try {
                 java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
                 c.setConnectTimeout(5000); c.setReadTimeout(8000);

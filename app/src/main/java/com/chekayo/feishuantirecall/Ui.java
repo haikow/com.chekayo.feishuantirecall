@@ -22,8 +22,7 @@ import android.widget.TextView;
 final class Ui {
     private Ui() { }
 
-    // ── 配色（深色为默认，浅色覆盖）─────────────────────────────────
-    static final int ACCENT = 0xFF3B9EFF;
+    static final int ACCENT = 0xFF245BDB;
     static final int ACCENT_DIM = 0xFF2A7FD4;
     static final int DANGER = 0xFFFF3B30;
     static final int SUCCESS = 0xFF34C759;
@@ -37,13 +36,14 @@ final class Ui {
         } catch (Throwable t) { return true; }
     }
 
-    static int bg(Context c)        { return isNight(c) ? 0xFF101522 : 0xFFF0F4FC; }
-    static int cardBg(Context c)    { return isNight(c) ? 0xE5263042 : 0xEDFFFFFF; }
-    static int titleColor(Context c){ return isNight(c) ? 0xFFF2F2F7 : 0xFF111111; }
-    static int subColor(Context c)  { return isNight(c) ? 0xFF9AA0A6 : 0xFF6B7280; }
-    static int muteColor(Context c) { return isNight(c) ? 0xFF6B7280 : 0xFF9CA3AF; }
-    static int divider(Context c)   { return isNight(c) ? 0x22FFFFFF : 0x11000000; }
-    static int sectionColor(Context c) { return isNight(c) ? 0xFF7EB6FF : 0xFF2A7FD4; }
+    static int bg(Context context)        { return isNight(context) ? 0xFF111214 : 0xFFF5F6F7; }
+    static int cardBg(Context context)    { return isNight(context) ? 0xFF1C1D20 : 0xFFFFFFFF; }
+    static int titleColor(Context context){ return isNight(context) ? 0xFFF0F1F2 : 0xFF1F2329; }
+    static int subColor(Context context)  { return isNight(context) ? 0xFFA6ABB3 : 0xFF646A73; }
+    static int muteColor(Context context) { return subColor(context); }
+    static int divider(Context context)   { return isNight(context) ? 0xFF34363A : 0xFFE5E6EB; }
+    static int accent(Context context)    { return isNight(context) ? 0xFF8CB4FF : ACCENT; }
+    static int sectionColor(Context context) { return subColor(context); }
 
     static int dp(Context ctx, int v) {
         return Math.round(v * ctx.getResources().getDisplayMetrics().density);
@@ -55,9 +55,7 @@ final class Ui {
     static LinearLayout page(Context c) {
         LinearLayout v = new LinearLayout(c);
         v.setOrientation(LinearLayout.VERTICAL);
-        v.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                isNight(c) ? new int[]{0xFF172338, 0xFF161B2A, 0xFF211B32}
-                        : new int[]{0xFFE7F0FF, 0xFFF3F5FC, 0xFFF2EAFE}));
+        v.setBackgroundColor(bg(c));
         return v;
     }
 
@@ -65,24 +63,18 @@ final class Ui {
     static LinearLayout card(Context c) {
         LinearLayout v = new LinearLayout(c);
         v.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable d = glass(c, 24, true);
-        v.setBackground(d);
-        v.setElevation(dp(c, 3));
+        v.setBackground(surface(c, 14));
         v.setClipToOutline(true);
         int p = dp(c, 4);
         v.setPadding(p, dp(c, 2), p, dp(c, 2));
         return v;
     }
 
-    static GradientDrawable glass(Context c, int radius, boolean translucent) {
-        boolean night = isNight(c);
-        int[] colors = translucent
-                ? (night ? new int[]{0xE5323D51, 0xDC202A3A} : new int[]{0xF5FFFFFF, 0xDBF7FAFF})
-                : (night ? new int[]{0xFF293447, 0xFF202939} : new int[]{0xFFFFFFFF, 0xFFF3F7FF});
-        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.TL_BR, colors);
-        d.setCornerRadius(dp(c, radius));
-        d.setStroke(dp(c, 1), night ? 0x38FFFFFF : 0xCCFFFFFF);
-        return d;
+    private static GradientDrawable surface(Context context, int radius) {
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(cardBg(context));
+        background.setCornerRadius(dp(context, radius));
+        return background;
     }
 
     static AlertDialog showDialog(AlertDialog.Builder builder) {
@@ -101,38 +93,9 @@ final class Ui {
         final android.view.Window window = dialog.getWindow();
         if (window == null) return;
         final Context c = dialog.getContext();
-        window.setBackgroundDrawable(glass(c, 28, false));
+        window.setBackgroundDrawable(surface(c, 16));
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         window.setDimAmount(0.24f);
-        if (Build.VERSION.SDK_INT >= 31) {
-            try { Blur31.apply(window, c); }
-            catch (Throwable t) { android.util.Log.w("fucklark", "系统模糊不可用，使用清晰背景", t); }
-        }
-    }
-
-    /** 将新系统 API 放在独立类中，旧安卓仍使用不透明卡片。 */
-    private static class Blur31 {
-        static void apply(final android.view.Window window, final Context c) {
-            final android.view.WindowManager wm = (android.view.WindowManager) c.getSystemService(Context.WINDOW_SERVICE);
-            if (wm == null) return;
-            final java.util.function.Consumer<Boolean> changed = new java.util.function.Consumer<Boolean>() {
-                @Override public void accept(Boolean enabled) {
-                    window.setBackgroundDrawable(glass(c, 28, enabled));
-                    window.setBackgroundBlurRadius(enabled ? dp(c, 28) : 0);
-                    window.setDimAmount(enabled ? 0.16f : 0.28f);
-                }
-            };
-            changed.accept(wm.isCrossWindowBlurEnabled());
-            final View decor = window.getDecorView();
-            wm.addCrossWindowBlurEnabledListener(changed);
-            decor.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-                @Override public void onViewAttachedToWindow(View v) {}
-                @Override public void onViewDetachedFromWindow(View v) {
-                    wm.removeCrossWindowBlurEnabledListener(changed);
-                    v.removeOnAttachStateChangeListener(this);
-                }
-            });
-        }
     }
 
     /** 分组小标题（卡片上方留白）。 */
@@ -162,19 +125,43 @@ final class Ui {
 
     // ── 设置行 ──────────────────────────────────────────────────────
 
-    interface OnToggle { void on(boolean b); }
+    interface OnToggle { void on(boolean enabled) throws Exception; }
 
-    /**
-     * 开关行：左标题+副标题，右 Switch。
-     * 这是主设置行样式——标题 15sp、副标题 12sp、行高约 56–72dp。
-     */
-    static View switchRow(Context c, String title, String sub, boolean checked, final OnToggle cb) {
-        return switchRow(c, title, sub, checked, ACCENT, cb);
+    static final class ToggleRow extends LinearLayout {
+        final Switch control;
+        TextView subtitle;
+        boolean binding;
+        boolean saving;
+
+        ToggleRow(Context context) {
+            super(context);
+            control = new Switch(context);
+        }
+
+        void bind(boolean value) {
+            if (saving || control.isChecked() == value) return;
+            binding = true;
+            try { control.setChecked(value); }
+            finally { binding = false; }
+        }
+
+        void saving(boolean active) {
+            saving = active;
+            control.setEnabled(!active && isEnabled());
+        }
     }
 
-    static View switchRow(Context c, String title, String sub, boolean checked, int accent,
+    static void textIfChanged(TextView view, String text) {
+        if (!android.text.TextUtils.equals(view.getText(), text)) view.setText(text);
+    }
+
+    static ToggleRow switchRow(Context c, String title, String sub, boolean checked, final OnToggle cb) {
+        return switchRow(c, title, sub, checked, accent(c), cb);
+    }
+
+    static ToggleRow switchRow(Context c, String title, String sub, boolean checked, int accent,
                           final OnToggle cb) {
-        LinearLayout row = new LinearLayout(c);
+        final ToggleRow row = new ToggleRow(c);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setBackground(new android.graphics.drawable.RippleDrawable(
                 ColorStateList.valueOf(isNight(c) ? 0x223B9EFF : 0x163B9EFF),
@@ -188,13 +175,14 @@ final class Ui {
         texts.setOrientation(LinearLayout.VERTICAL);
         TextView tv = new TextView(c);
         tv.setText(title);
-        tv.setTextSize(15);
+        tv.setTextSize(16);
         tv.setTextColor(titleColor(c));
         texts.addView(tv);
         if (sub != null && !sub.isEmpty()) {
             TextView st = new TextView(c);
+            row.subtitle = st;
             st.setText(sub);
-            st.setTextSize(12);
+            st.setTextSize(13);
             st.setTextColor(subColor(c));
             st.setPadding(0, dp(c, 3), 0, 0);
             texts.addView(st);
@@ -204,12 +192,22 @@ final class Ui {
         tlp.rightMargin = dp(c, 16);
         row.addView(texts, tlp);
 
-        final Switch sw = new Switch(c);
+        final Switch sw = row.control;
+        sw.setContentDescription(title);
         sw.setChecked(checked);
         tintSwitch(sw, accent);
         sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                if (cb != null) cb.on(isChecked);
+                if (cb == null || row.binding) return;
+                try {
+                    cb.on(isChecked);
+                } catch (Exception failure) {
+                    b.setOnCheckedChangeListener(null);
+                    b.setChecked(!isChecked);
+                    b.setOnCheckedChangeListener(this);
+                    android.widget.Toast.makeText(b.getContext(), "设置未保存，请重试",
+                            android.widget.Toast.LENGTH_SHORT).show();
+                }
             }
         });
         row.addView(sw);
@@ -224,11 +222,12 @@ final class Ui {
 
     /** 启用/禁用整行（含子开关与文字），用于父子配置项联动。 */
     static void setRowEnabled(View row, boolean enabled) {
-        if (row == null) return;
+        if (row == null || row.isEnabled() == enabled) return;
         row.setAlpha(enabled ? 1f : 0.45f);
         row.setEnabled(enabled);
         row.setClickable(enabled);
         setChildrenEnabled(row, enabled);
+        if (row instanceof ToggleRow && ((ToggleRow) row).saving) ((ToggleRow) row).saving(true);
     }
 
     private static void setChildrenEnabled(View v, boolean enabled) {
@@ -245,9 +244,19 @@ final class Ui {
         }
     }
 
-    /** 导航行：左标题+副标题，右 ›。整行可点。 */
-    static View navRow(Context c, String title, String sub, int accent, View.OnClickListener cl) {
-        LinearLayout row = new LinearLayout(c);
+    static final class NavRow extends LinearLayout {
+        final TextView title;
+        final TextView subtitle;
+
+        NavRow(Context context) {
+            super(context);
+            title = new TextView(context);
+            subtitle = new TextView(context);
+        }
+    }
+
+    static NavRow navRow(Context c, String title, String sub, int accent, View.OnClickListener cl) {
+        NavRow row = new NavRow(c);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setBackground(new android.graphics.drawable.RippleDrawable(
                 ColorStateList.valueOf(isNight(c) ? 0x223B9EFF : 0x163B9EFF),
@@ -261,15 +270,15 @@ final class Ui {
 
         LinearLayout texts = new LinearLayout(c);
         texts.setOrientation(LinearLayout.VERTICAL);
-        TextView tv = new TextView(c);
+        TextView tv = row.title;
         tv.setText(title);
-        tv.setTextSize(15);
-        tv.setTextColor(accent != 0 ? accent : titleColor(c));
+        tv.setTextSize(16);
+        tv.setTextColor(titleColor(c));
         texts.addView(tv);
         if (sub != null && !sub.isEmpty()) {
-            TextView st = new TextView(c);
+            TextView st = row.subtitle;
             st.setText(sub);
-            st.setTextSize(12);
+            st.setTextSize(13);
             st.setTextColor(subColor(c));
             st.setPadding(0, dp(c, 3), 0, 0);
             texts.addView(st);
@@ -282,7 +291,8 @@ final class Ui {
         TextView chev = new TextView(c);
         chev.setText("›");
         chev.setTextSize(20);
-        chev.setTextColor(muteColor(c));
+        chev.setTextColor(accent == ACCENT ? subColor(c) : accent);
+        chev.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         row.addView(chev);
         return row;
     }
@@ -296,7 +306,7 @@ final class Ui {
     static View footer(Context c, String text) {
         TextView v = new TextView(c);
         v.setText(text);
-        v.setTextSize(12);
+        v.setTextSize(13);
         v.setGravity(Gravity.CENTER);
         v.setTextColor(muteColor(c));
         v.setPadding(dp(c, 16), dp(c, 24), dp(c, 16), dp(c, 20));

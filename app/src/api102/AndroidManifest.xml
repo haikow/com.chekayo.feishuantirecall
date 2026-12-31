@@ -42,15 +42,5 @@
             android:exported="true"
             android:grantUriPermissions="false" />
 
-        <receiver android:name=".BlockLog$Receiver" android:exported="true" />
-
-        <receiver
-            android:name=".ArchiveSync$Receiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.chekayo.feishuantirecall.ARCHIVE_PUSH" />
-            </intent-filter>
-        </receiver>
-
     </application>
 </manifest>

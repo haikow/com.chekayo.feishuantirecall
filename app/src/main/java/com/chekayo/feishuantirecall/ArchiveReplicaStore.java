@@ -23,7 +23,7 @@ final class ArchiveReplicaStore {
             if (!ArchiveScopeStore.accepts(files, scope)) throw new SecurityException("Stale archive scope");
             if (HistoricalArchiveScanner.isSnapshotFileName(name)) {
                 File snapDir = HistoricalArchiveScanner.hostSnapshotDir(files, scope.source);
-                ArchiveScopeStore.writeBytes(new File(snapDir, name), bytes);
+                AtomicFiles.write(new File(snapDir, name), bytes);
                 return;
             }
             ArchiveScopeStore.ensure(files, scope);
@@ -36,7 +36,7 @@ final class ArchiveReplicaStore {
                 return;
                 }
             }
-            ArchiveScopeStore.writeBytes(new File(scope.directory(files), name), bytes);
+            AtomicFiles.write(new File(scope.directory(files), name), bytes);
         }
     }
 
