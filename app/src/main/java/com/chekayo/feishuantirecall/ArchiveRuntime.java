@@ -14,7 +14,7 @@ public final class ArchiveRuntime {
     private static volatile Context context;
     private static volatile ClassLoader loader;
     private static volatile ArchiveScope session;
-    private static volatile ArchiveOptions options = new ArchiveOptions(false, ArchiveOptions.DEFAULT_MINUTES);
+    private static volatile ArchiveOptions options = new ArchiveOptions(ArchiveOptions.DEFAULT_MINUTES);
     private static boolean installed;
     private static java.util.concurrent.ScheduledExecutorService workerExecutor;
     private static long revision;
@@ -158,7 +158,7 @@ public final class ArchiveRuntime {
             Diag.once("档案范围同步至模块进程未获确认，将自动重试");
             return;
         }
-        options = new ArchiveOptions(response.getBoolean("enabled", false), response.getInt("minutes", ArchiveOptions.DEFAULT_MINUTES));
+        options = new ArchiveOptions(response.getInt("minutes", ArchiveOptions.DEFAULT_MINUTES));
         ArchiveScope expected = session;
         if (expected != null && isCurrent(expected)) {
             long[] acknowledged = response.getLongArray("acknowledged");
@@ -206,7 +206,7 @@ public final class ArchiveRuntime {
     public static void saveOptions(Context ctx, ArchiveOptions value) throws Exception {
         if (Config.MODULE_PKG.equals(ctx.getPackageName())) ArchiveOptions.save(ctx.getFilesDir(), value);
         else {
-            Bundle bundle = new Bundle(); bundle.putBoolean("enabled", value.enabled); bundle.putInt("minutes", value.minutes);
+            Bundle bundle = new Bundle(); bundle.putInt("minutes", value.minutes);
             Bundle reply = ctx.getContentResolver().call(ConfigProvider.URI, "archiveOptionsSet", null, bundle);
             if (reply == null || !reply.getBoolean("ok")) throw new java.io.IOException("设置未保存");
         }

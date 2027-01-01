@@ -306,29 +306,12 @@ public final class ProfileCardSyncHelper {
 
     static String labelKey(String t) {
         if (t == null) return null;
-        t = t.trim();
-        if (t.equals("部门") || t.equalsIgnoreCase("Department")) return "department";
-        if (t.equals("企业邮箱") || t.equals("邮箱")
-                || t.equalsIgnoreCase("Email") || t.equalsIgnoreCase("Enterprise Email")) return "email";
-        if (t.equals("直属上级") || t.equals("上级")
-                || t.equalsIgnoreCase("Direct Manager") || t.equalsIgnoreCase("Manager")) return "leader";
-        if (t.equals("职务") || t.equalsIgnoreCase("Job Title") || t.equalsIgnoreCase("Title")) return "position";
-        if (t.equals("工号") || t.equals("员工编号") || t.equals("员工 ID") || t.equals("员工ID")
-                || t.equalsIgnoreCase("Employee ID")) return "employee_id";
-        if (t.equals("手机号") || t.equals("手机") || t.equalsIgnoreCase("Phone")) return "phone";
-        if (t.equals("城市") || t.equals("所在城市") || t.equalsIgnoreCase("City")) return "city";
-        return null;
+        String target = ProfileBulk.resolveProfileFieldTarget("", t);
+        return target.isEmpty() ? null : target;
     }
 
-    static String profileFieldKey(String pbKey) {
-        if (ProfileBulk.SEC_DEPT.equals(pbKey)) return "department";
-        if (ProfileBulk.SEC_EMAIL.equals(pbKey)) return "email";
-        if (ProfileBulk.SEC_JOBNO.equals(pbKey)) return "employee_id";
-        if (ProfileBulk.SEC_TITLE.equals(pbKey)) return "position";
-        if (ProfileBulk.SEC_LEADER.equals(pbKey)) return "leader";
-        if (ProfileBulk.SEC_PHONE.equals(pbKey)) return "phone";
-        if (ProfileBulk.SEC_NICK.equals(pbKey)) return "nickname";
-        return "";
+    static String profileFieldKey(String pbKey, String i18nLabel) {
+        return ProfileBulk.resolveProfileFieldTarget(pbKey, i18nLabel);
     }
 
     public static JSONObject parseUserProfileResponseObject(String expectedUid, Object response) {
@@ -368,10 +351,17 @@ public final class ProfileCardSyncHelper {
                 for (int i = 0; i < list.size(); i++) {
                     Object pf = list.get(i);
                     String k = asTrimmedString(getFieldValue(pf, "key"));
-                    String target = profileFieldKey(k);
+                    String label = asTrimmedString(getFieldValue(pf, "i18n_names"));
+                    String target = profileFieldKey(k, label);
                     if (target.isEmpty()) continue;
                     String flatVal = ProfileBulk.flat(asTrimmedString(getFieldValue(pf, "json_field_val")));
-                    if (!flatVal.isEmpty()) row.put(target, flatVal);
+                    if (!flatVal.isEmpty()) {
+                        if ("department".equals(target)) {
+                            row.put(target, ProfileBulk.preferDeeperDepartment(row.optString(target, ""), flatVal));
+                        } else {
+                            row.put(target, flatVal);
+                        }
+                    }
                 }
             }
             return row;

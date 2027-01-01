@@ -45,8 +45,9 @@ final class OrganizationApiCollector {
     private static final int MAX_MEMBERS = 100000;
     private static final long REQUEST_TIMEOUT_MS = 20_000L;
     private static final long RUN_TIMEOUT_MS = 9 * 60_000L;
-    private static final long PROFILE_DELAY_MS = 750L;
-    private static final long PROFILE_CACHE_MS = 30 * 60_000L;
+    private static final long BASIC_DELAY_MS = 250L;
+    private static final long PROFILE_DELAY_MS = 400L;
+    private static final int PROFILE_SCHEMA_VERSION = 2;
 
     private static HandlerThread thread;
     private static Handler handler;
@@ -91,12 +92,37 @@ final class OrganizationApiCollector {
                     return;
                 }
                 String uid = scope.account;
-                if (!force && !com.chekayo.feishuantirecall.ArchiveRuntime.options(appContext).enabled) return;
                 File destination = new File(com.chekayo.feishuantirecall.AccountPaths.resignDir(
                         appContext, appContext.getPackageName(), uid), "profiles.json");
+                boolean hasCheckpoint = hasPendingCheckpoint(destination);
+                if (!force && !hasCheckpoint && !com.chekayo.feishuantirecall.ArchiveRuntime.options(appContext).isAutoEnabled()) {
+                    return;
+                }
                 refresh(appContext, hostLoader, destination, force);
             }
         });
+    }
+
+    private static boolean hasPendingCheckpoint(File destination) {
+        if (destination == null || destination.getParentFile() == null) return false;
+        File cp = new File(destination.getParentFile(), "organization_checkpoint.json");
+        return cp.isFile() && cp.length() > 0;
+    }
+
+    private static boolean fastPathDueByMeta(File destination, com.chekayo.feishuantirecall.ArchiveOptions options) {
+        if (!options.isAutoEnabled()) return false;
+        if (destination == null || destination.getParentFile() == null) return true;
+        try {
+            File metaFile = new File(destination.getParentFile(), "archive_sync_meta.json");
+            if (!metaFile.isFile()) return true;
+            JSONObject meta = new JSONObject(readSnapshot(metaFile));
+            long lastFast = meta.optLong("lastFastPathAt", meta.optLong("lastSuccess", 0));
+            if (lastFast <= 0) return true;
+            long nowWall = System.currentTimeMillis();
+            return nowWall < lastFast || nowWall - lastFast >= options.intervalMillis();
+        } catch (Throwable ignored) {
+            return true;
+        }
     }
 
     private static void ensureWorker() {
@@ -115,24 +141,42 @@ final class OrganizationApiCollector {
             profilesFile = destination;
             com.chekayo.feishuantirecall.ArchiveScope scope = com.chekayo.feishuantirecall.ArchiveRuntime.current(context);
             if (scope == null || !com.chekayo.feishuantirecall.ArchiveRuntime.isCurrent(scope)) return;
-            String account = scope.account;
-            if (!force && !com.chekayo.feishuantirecall.ArchiveRuntime.options(context).due(scope.key(), lastPeriodicAccount,
-                    android.os.SystemClock.elapsedRealtime(), lastPeriodicStart)) return;
+            com.chekayo.feishuantirecall.ArchiveOptions options = com.chekayo.feishuantirecall.ArchiveRuntime.options(context);
+            boolean hasCheckpoint = hasPendingCheckpoint(destination);
+            long nowElapsed = android.os.SystemClock.elapsedRealtime();
+            boolean intervalDue = options.due(scope.key(), lastPeriodicAccount, nowElapsed, lastPeriodicStart)
+                    && (lastPeriodicStart > 0 || fastPathDueByMeta(destination, options));
+
             if (activeRun != null && current(activeRun.id)) {
-                if (force) android.util.Log.i(TAG, "组织采集正在进行，继续当前进度");
-                return;
+                if (!activeRun.fastCompleted) {
+                    if (force) android.util.Log.i(TAG, "快路径组织采集正在进行，继续当前进度");
+                    return;
+                }
+                // 慢路径详情补齐进行中：仅在用户强制刷新或新周期到期时让位给新一轮快路径。
+                if (!force && !intervalDue) return;
+                activeRun.flush(false);
+                activeRun.finished = true;
+                activeRun.checkpointFile().delete();
+                activeRun = null;
             }
-            lastPeriodicStart = android.os.SystemClock.elapsedRealtime();
-            lastPeriodicAccount = scope.key();
+
+            if (!force && !hasCheckpoint && !intervalDue) return;
+            if (!force && hasCheckpoint && !intervalDue && lastPeriodicStart == 0) {
+                // 未完成断点跨重启自动续跑，不刷新上次周期时刻。
+            } else {
+                lastPeriodicStart = nowElapsed;
+                lastPeriodicAccount = scope.key();
+            }
             ensureWorker();
             final long runGeneration = ++generation;
+            final boolean forceRefresh = force;
             handler.post(new Runnable() {
-                @Override public void run() { begin(runGeneration); }
+                @Override public void run() { begin(runGeneration, forceRefresh); }
             });
         }
     }
 
-    private static void begin(long runGeneration) {
+    private static void begin(long runGeneration, boolean forceRefresh) {
         if (runGeneration != generation) return;
         activeRun = null;
         try {
@@ -163,30 +207,57 @@ final class OrganizationApiCollector {
                 com.chekayo.feishuantirecall.Diag.w("组织采集启动前迁移旧档案失败: " + error.getClass().getSimpleName());
             }
             if (run.restoreCheckpoint()) {
-                run.importedLegacy += earlyMigrated;
-                android.util.Log.i(TAG, "组织采集已恢复断点：部门页=" + run.departmentCount + "，成员=" + run.members.size());
-                com.chekayo.feishuantirecall.Diag.w("组织采集已恢复断点：部门页=" + run.departmentCount + "，成员=" + run.members.size());
-                run.nextDepartment();
-                return;
+                if (forceRefresh && run.fastCompleted) {
+                    // 用户手动触发刷新且上次快路径已完成：丢弃旧慢路径游标，重跑快路径（已抓详情在 profiles.json 自动复用）。
+                    run.checkpointFile().delete();
+                    run = new Run(runGeneration, profilesFile, account, hostLoader);
+                    run.scope = com.chekayo.feishuantirecall.ArchiveRuntime.current(appContext);
+                    activeRun = run;
+                    run.segmentStarted = android.os.SystemClock.elapsedRealtime();
+                } else {
+                    run.importedLegacy += earlyMigrated;
+                    String resumeStage = run.fastCompleted ? "slow_details"
+                            : (run.departments.isEmpty() ? "fast_basic" : "fast_departments");
+                    run.writeSyncProgress(resumeStage, false);
+                    android.util.Log.i(TAG, "组织采集已恢复断点：阶段=" + resumeStage
+                            + "，部门页=" + run.departmentCount + "，成员=" + run.members.size()
+                            + "，详情=" + run.profileIndex + "/" + run.profileIds.size());
+                    com.chekayo.feishuantirecall.Diag.w("组织采集已恢复断点：阶段=" + resumeStage
+                            + "，部门页=" + run.departmentCount + "，成员=" + run.members.size());
+                    if (run.fastCompleted) run.startProfiles();
+                    else run.nextDepartment();
+                    return;
+                }
             }
-            run.importedLegacy += earlyMigrated;
+            final Run active = run;
+            active.importedLegacy += earlyMigrated;
+            active.writeSyncProgress("fast_departments", false);
             RequestBuilder requestBuilder = OrganizationApiCompat.newRequest(hostLoader, DEPT_REQUEST);
             setEnum(requestBuilder, "sync_data_strategy", STRATEGY_CLASS, "FORCE_SERVER");
             send("GET_SUBORDINATE_DEPARTMENTS", requestBuilder, DEPT_RESPONSE,
                     new ResponseHandler() {
                 @Override public void onResponse(Object response) {
                     Object roots = field(response, "departments");
-                    if (!(roots instanceof List)) { run.errors++; run.finish(); return; }
+                    if (!(roots instanceof List)) {
+                        active.fatalDeptError = true;
+                        active.errors++;
+                        active.finish();
+                        return;
+                    }
                     List<?> departments = (List<?>) roots;
                     Object count = field(response, "member_count");
-                    if (count instanceof Number && ((Number) count).intValue() >= 0) run.expectedMemberCount = ((Number) count).intValue();
-                    for (Object department : departments) run.enqueueDepartment(department, 0, 0);
-                    if (departments.isEmpty()) run.errors++;
-                    run.saveCheckpoint();
-                    run.nextDepartment();
+                    if (count instanceof Number && ((Number) count).intValue() >= 0) active.expectedMemberCount = ((Number) count).intValue();
+                    for (Object department : departments) active.enqueueDepartment(department, 0, 0);
+                    if (departments.isEmpty()) {
+                        active.fatalDeptError = true;
+                        active.errors++;
+                    }
+                    active.saveCheckpoint();
+                    active.writeSyncProgress("fast_departments", false);
+                    active.nextDepartment();
                 }
-            }, run);
-            android.util.Log.i(TAG, "已请求所属部门，将回溯祖先并遍历可见组织分支");
+            }, active);
+            android.util.Log.i(TAG, "已请求所属部门，将执行两阶段组织采集（快路径建立基线 + 慢路径增量补齐详情）");
             com.chekayo.feishuantirecall.Diag.w("组织采集已启动：正在请求所属部门");
         } catch (Throwable e) {
             fail(runGeneration, "启动通讯录请求", e);
@@ -224,6 +295,14 @@ final class OrganizationApiCollector {
         JSONObject localLegacy = new JSONObject(), remoteLegacy = new JSONObject();
         int basicIndex, importedLegacy, cachedProfiles, skippedSmsProfiles;
         boolean basicPrepared, basicComplete, basicRequest;
+        boolean fastCompleted;
+        boolean fatalDeptError;
+        boolean exceededLimit;
+        int deptFailures;
+        int basicFailures;
+        int detailErrors;
+        int profilesSincePush;
+        int basicBatchesSinceFlush;
         int expectedMemberCount = -1;
         int rosterStatusUnknown;
         int historicalStatusUnknown;
@@ -303,8 +382,6 @@ final class OrganizationApiCollector {
                 b.set("department_id", page.departmentId);
                 b.set("offset", Integer.valueOf(page.departmentOffset));
                 b.set("count", Integer.valueOf(PAGE_SIZE));
-                b.set("chatter_offset", Integer.valueOf(page.chatterOffset));
-                b.set("chatter_count", Integer.valueOf(PAGE_SIZE));
                 b.set("need_path", Boolean.TRUE);
                 b.set("sub_department_paging", Boolean.TRUE);
                 b.set("use_display_order", Boolean.TRUE);
@@ -318,7 +395,11 @@ final class OrganizationApiCollector {
                             android.util.Log.w(TAG, "解析部门响应失败: " + e.getClass().getSimpleName());
                         }
                         departmentRequest = false;
-                        if (++pagesSinceCheckpoint >= 25) { flush(); saveCheckpoint(); }
+                        if (++pagesSinceCheckpoint >= 25) {
+                            flush(false);
+                            saveCheckpoint();
+                            writeSyncProgress("fast_departments", false);
+                        }
                         handler.postDelayed(new Runnable() {
                             @Override public void run() { nextDepartment(); }
                         }, 100L);
@@ -326,6 +407,7 @@ final class OrganizationApiCollector {
                 }, this);
             } catch (Throwable e) {
                 departmentRequest = false;
+                deptFailures++;
                 errors++;
                 android.util.Log.w(TAG, "部门请求不可用: " + e.getClass().getSimpleName());
                 handler.post(new Runnable() {
@@ -343,14 +425,22 @@ final class OrganizationApiCollector {
             if (structure == null) { errors++; return; }
             Object department = field(structure, "department");
             discoverAncestors(department);
-            if (page.chatterOffset == 0) {
-                for (Object child : list(field(structure, "sub_departments"))) enqueueDepartment(child, 0, 0);
+            int newSubDepts = 0;
+            for (Object child : list(field(structure, "sub_departments"))) {
+                String childId = string(field(child, "id"));
+                boolean existed = validDepartmentId(childId) && departmentNodes.containsKey(childId);
+                enqueueDepartment(child, 0, 0);
+                if (validDepartmentId(childId) && !existed) newSubDepts++;
             }
             String depId = string(field(department, "id"));
             if (!validDepartmentId(depId)) depId = page.departmentId;
             String name = string(field(department, "name"));
-            for (Object chatter : list(field(structure, "chatters"))) {
-                mergeDepartmentMember(chatter, "", depId, name.isEmpty() ? page.name : name);
+            int newChatters = 0;
+            List<?> chatters = list(field(structure, "chatters"));
+            for (Object chatter : chatters) {
+                if (mergeDepartmentMember(chatter, "", depId, name.isEmpty() ? page.name : name)) {
+                    newChatters++;
+                }
             }
             // 负责人不一定包含在 chatters；管理员有时仅返回 ID，统一补取基础资料并按 ID 去重。
             mergeDepartmentMember(field(structure, "leader"), "", depId, name);
@@ -360,33 +450,38 @@ final class OrganizationApiCollector {
                 for (Object administrator : list(field(structure, key)))
                     mergeDepartmentMember(null, string(administrator), depId, name);
             if (bool(field(structure, "is_user_exceed_limit"))) {
+                exceededLimit = true;
                 errors++;
                 android.util.Log.w(TAG, "部门成员受到服务端可见数量限制，本轮标记为部分完成");
             }
-            // 成员分页始终以部门偏移 0 为基准，避免两个游标构成笛卡尔积。
-            if (page.departmentOffset == 0 && bool(field(structure, "has_more")))
-                enqueuePage(page, 0, page.chatterOffset + PAGE_SIZE);
-            if (page.chatterOffset == 0 && bool(field(structure, "has_more_department")))
+            // 飞书服务端按 offset/count 分页返回部门成员与子部门；同时加无进展保护，杜绝 has_more 恒真死循环。
+            boolean hasMore = bool(field(structure, "has_more")) || bool(field(structure, "has_more_department"));
+            if (hasMore && (newChatters > 0 || newSubDepts > 0)) {
                 enqueuePage(page, page.departmentOffset + PAGE_SIZE, 0);
+            }
         }
 
-        void mergeDepartmentMember(Object chatter, String fallbackId, String depId, String departmentName) {
+        boolean mergeDepartmentMember(Object chatter, String fallbackId, String depId, String departmentName) {
             String uid = string(field(chatter, "id"));
             if (uid.isEmpty()) uid = fallbackId;
-            if (!OrganizationApiCompat.validId(uid)) return;
+            if (!OrganizationApiCompat.validId(uid)) return false;
             String tenant = string(field(chatter, "tenant_id"));
-            if (!tenant.isEmpty() && scope != null && !scope.tenant.equals(tenant)) return;
-            if (isBot(chatter)) return;
-            if (!members.containsKey(uid) && members.size() >= MAX_MEMBERS) { errors++; return; }
+            if (!tenant.isEmpty() && scope != null && !scope.tenant.equals(tenant)) return false;
+            if (isBot(chatter)) return false;
+            if (!members.containsKey(uid) && members.size() >= MAX_MEMBERS) { errors++; return false; }
             mergeChatter(chatter, departmentName);
+            boolean newlyAddedToDept = false;
             try {
                 JSONObject row = members.get(uid);
                 if (row == null) { row = new JSONObject().put("id", uid); members.put(uid, row); }
                 JSONArray ids = row.optJSONArray("department_ids");
                 if (ids == null) { ids = new JSONArray(); row.put("department_ids", ids); }
+                int prevLen = ids.length();
                 addUnique(ids, depId);
+                newlyAddedToDept = ids.length() > prevLen;
                 rosterIds.add(uid); dirtyMembers.add(uid);
             } catch (Exception ignored) { errors++; }
+            return newlyAddedToDept;
         }
 
         void prepareBasicProfiles() {
@@ -440,13 +535,8 @@ final class OrganizationApiCollector {
             if (pauseIfNeeded()) return;
             if (basicIndex >= basicIds.size()) {
                 basicComplete = true;
-                try {
-                    HashSet<String> proven = new HashSet<String>(verifiedIds);
-                    proven.addAll(LegacyArchiveMigration.keys(localLegacy));
-                    if (current(id)) importedLegacy += LegacyArchiveMigration.importRows(destination, remoteLegacy,
-                            scope.tenant, rosterIds, proven, false);
-                } catch (Exception ignored) { errors++; }
-                flush(); saveCheckpoint(); startProfiles(); return;
+                completeFastPath();
+                return;
             }
             final ArrayList<String> batch = new ArrayList<String>(basicIds.subList(basicIndex, Math.min(basicIds.size(), basicIndex + 100)));
             basicIndex += batch.size(); basicRequest = true;
@@ -458,15 +548,59 @@ final class OrganizationApiCollector {
                 send("MGET_CHATTERS", b, CHATTERS_RESPONSE, new ResponseHandler() {
                     @Override public void onResponse(Object response) {
                         consumeBasicProfiles(batch, response);
-                        basicRequest = false; flush(); saveCheckpoint();
-                        handler.postDelayed(new Runnable() { @Override public void run() { nextBasicProfiles(); } }, PROFILE_DELAY_MS);
+                        basicRequest = false;
+                        if (++basicBatchesSinceFlush >= 10) {
+                            basicBatchesSinceFlush = 0;
+                            flush(false);
+                            saveCheckpoint();
+                        }
+                        writeSyncProgress("fast_basic", false);
+                        handler.postDelayed(new Runnable() { @Override public void run() { nextBasicProfiles(); } }, BASIC_DELAY_MS);
                     }
                 }, this);
             } catch (Exception error) {
+                basicFailures++;
                 recordFailure("MGET_CHATTERS 构造或派发", error);
                 basicRequest = false;
-                handler.postDelayed(new Runnable() { @Override public void run() { nextBasicProfiles(); } }, PROFILE_DELAY_MS);
+                handler.postDelayed(new Runnable() { @Override public void run() { nextBasicProfiles(); } }, BASIC_DELAY_MS);
             }
+        }
+
+        /** 快路径收尾：立刻汇总全员部门路径、建基线/产出组织动态并推送给模块，然后转入慢路径详情增量补齐。 */
+        void completeFastPath() {
+            if (!current(id)) return;
+            if (!fastCompleted) {
+                try {
+                    HashSet<String> proven = new HashSet<String>(verifiedIds);
+                    proven.addAll(LegacyArchiveMigration.keys(localLegacy));
+                    if (current(id)) importedLegacy += LegacyArchiveMigration.importRows(destination, remoteLegacy,
+                            scope.tenant, rosterIds, proven, false);
+                } catch (Exception ignored) { errors++; }
+                // 祖先部门可能晚于子部门发现，在快路径收尾时统一按完整部门树重算全员归属路径。
+                dirtyMembers.addAll(rosterIds);
+                flush(false);
+                boolean cleanRoster = !fatalDeptError && !exceededLimit && deptFailures == 0 && basicFailures == 0
+                        && !rosterIds.isEmpty();
+                try {
+                    JSONObject allProfiles = destination.isFile()
+                            ? new JSONObject(readSnapshot(destination)) : new JSONObject();
+                    com.chekayo.feishuantirecall.EmploymentEvents.completedFastPath(
+                            destination, allProfiles, rosterIds, cleanRoster);
+                } catch (Exception ignored) {
+                    errors++;
+                }
+                fastCompleted = true;
+                writeOrganizationReport(false);
+                writeSyncProgress("slow_details", false);
+                saveCheckpoint();
+                com.chekayo.feishuantirecall.ArchiveSync.pushAll();
+                String fastSummary = "快路径花名册已完成：部门=" + departmentNodes.size()
+                        + "，当前组织成员=" + rosterIds.size() + "，档案成员=" + members.size()
+                        + "，基线=" + (cleanRoster ? "已就绪" : "部分完成");
+                android.util.Log.i(TAG, fastSummary);
+                com.chekayo.feishuantirecall.Diag.w(fastSummary);
+            }
+            startProfiles();
         }
 
         void consumeBasicProfiles(List<String> requested, Object response) {
@@ -530,6 +664,7 @@ final class OrganizationApiCollector {
         void startProfiles() {
             if (!current(id) || profileRequest) return;
             if (!basicComplete) { nextBasicProfiles(); return; }
+            if (!fastCompleted) { completeFastPath(); return; }
             if (pauseIfNeeded()) return;
             if (profileIds.isEmpty()) {
                 addHistoricalMembers();
@@ -537,13 +672,15 @@ final class OrganizationApiCollector {
                 try { if (destination.isFile()) cached = new JSONObject(readSnapshot(destination)); }
                 catch (Exception ignored) { errors++; }
                 for (String uid : members.keySet()) {
-                    // 离职详情常被服务端拒绝，已有基础信息和历史资料即可，无需逐个撞不可用的资料页。
+                    // 离职详情常被服务端拒绝；慢路径只对缺失详情、旧解析版本或 update_time 有变动的在职成员增量补齐。
                     JSONObject member = members.get(uid);
                     if (!member.optBoolean("is_resigned", false) && (rosterIds.contains(uid) || verifiedIds.contains(uid))) {
-                        if (reusableProfile(cached.optJSONObject(uid), member, System.currentTimeMillis())) cachedProfiles++;
+                        if (reusableProfile(cached.optJSONObject(uid), member)) cachedProfiles++;
                         else profileIds.add(uid);
                     }
                 }
+                prioritizeNearbyMembers();
+                writeSyncProgress("slow_details", false);
             }
             if (profileIndex >= profileIds.size()) { finish(); return; }
             final String userId = profileIds.get(profileIndex++);
@@ -562,10 +699,22 @@ final class OrganizationApiCollector {
                         new ResponseHandler() {
                     @Override public void onResponse(Object response) {
                         try { mergeProfile(userId, response); }
-                        catch (Exception error) { recordFailure("GET_USER_PROFILE_V2 解析成员资料", error); }
+                        catch (Exception error) {
+                            detailErrors++;
+                            recordFailure("GET_USER_PROFILE_V2 解析成员资料", error);
+                        }
                         profileRequest = false;
                         consecutiveProfileErrors = 0;
-                        if (++profilesSinceFlush >= 25) { flush(); saveCheckpoint(); }
+                        profilesSincePush++;
+                        if (++profilesSinceFlush >= 25) {
+                            flush(false);
+                            saveCheckpoint();
+                            writeSyncProgress("slow_details", false);
+                        }
+                        if (profilesSincePush >= 150) {
+                            profilesSincePush = 0;
+                            com.chekayo.feishuantirecall.ArchiveSync.pushAll();
+                        }
                         handler.postDelayed(new Runnable() {
                             @Override public void run() { startProfiles(); }
                         }, PROFILE_DELAY_MS);
@@ -573,12 +722,71 @@ final class OrganizationApiCollector {
                 }, this);
             } catch (Throwable e) {
                 profileRequest = false;
+                detailErrors++;
                 recordFailure("GET_USER_PROFILE_V2 构造或派发", e);
                 if (++consecutiveProfileErrors >= 20) { finish(); return; }
+                long delay = profileBackoffDelay(consecutiveProfileErrors);
                 handler.postDelayed(new Runnable() {
                     @Override public void run() { startProfiles(); }
-                }, PROFILE_DELAY_MS);
+                }, delay);
             }
+        }
+
+        /** 按与当前登录账号的部门路径公共前缀深度降序排序，优先补齐本部门及同级分支同事。 */
+        void prioritizeNearbyMembers() {
+            if (profileIds.size() <= 1) return;
+            final List<String[]> myPaths = memberPathSegments(members.get(account));
+            if (myPaths.isEmpty()) return;
+            final java.util.HashMap<String, Integer> scores = new java.util.HashMap<String, Integer>(profileIds.size());
+            for (String uid : profileIds) {
+                scores.put(uid, Integer.valueOf(proximityScore(memberPathSegments(members.get(uid)), myPaths)));
+            }
+            java.util.Collections.sort(profileIds, new java.util.Comparator<String>() {
+                @Override public int compare(String a, String b) {
+                    int sa = scores.containsKey(a) ? scores.get(a).intValue() : 0;
+                    int sb = scores.containsKey(b) ? scores.get(b).intValue() : 0;
+                    return Integer.compare(sb, sa);
+                }
+            });
+        }
+
+        private List<String[]> memberPathSegments(JSONObject row) {
+            ArrayList<String[]> out = new ArrayList<String[]>();
+            if (row == null) return out;
+            JSONArray ids = row.optJSONArray("department_ids");
+            if (ids != null && ids.length() > 0) {
+                for (int i = 0; i < ids.length(); i++) {
+                    String p = departmentPath(ids.optString(i));
+                    if (!p.isEmpty()) out.add(p.split("/"));
+                }
+            }
+            if (out.isEmpty()) {
+                String dept = row.optString("department", "").trim();
+                if (!dept.isEmpty()) {
+                    for (String p : dept.split("[;；]")) {
+                        String t = p.trim();
+                        if (!t.isEmpty()) out.add(t.split("/"));
+                    }
+                }
+            }
+            return out;
+        }
+
+        private static int proximityScore(List<String[]> candidate, List<String[]> mine) {
+            int best = 0;
+            for (String[] a : candidate) {
+                for (String[] b : mine) {
+                    int common = 0;
+                    int limit = Math.min(a.length, b.length);
+                    while (common < limit && a[common].trim().equals(b[common].trim())) common++;
+                    if (common == 0) continue;
+                    int score = common * 10;
+                    if (common == b.length && a.length == b.length) score += 100; // 同直属末级部门最高优先
+                    else if (common >= b.length - 1) score += 40; // 同级兄弟部门次优先
+                    if (score > best) best = score;
+                }
+            }
+            return best;
         }
 
         void mergeProfile(String userId, Object response) throws Exception {
@@ -604,16 +812,31 @@ final class OrganizationApiCollector {
             }
             for (Object profileField : list(field(response, "field_orders"))) {
                 String key = string(field(profileField, "key"));
+                String label = i18nString(field(profileField, "i18n_names"));
                 String raw = string(field(profileField, "json_field_val"));
                 // 只记录标准字段名与非空计数，不记录字段值、通讯令牌或任意自定义字段名。
                 if (key.matches("B-[A-Z0-9-]{1,64}") && meaningfulField(raw)) {
                     Integer count = fieldCounts.get(key);
                     fieldCounts.put(key, count == null ? 1 : count + 1);
                 }
-                String target = profileKey(key);
+                String target = ProfileBulk.resolveProfileFieldTarget(key, label);
                 if (target.isEmpty()) continue;
-                String value = ProfileBulk.flat(string(field(profileField, "json_field_val")));
-                if (!value.isEmpty()) row.put(target, value);
+                String value = ProfileBulk.flat(raw);
+                if (value.isEmpty()) continue;
+                if ("department".equals(target)) {
+                    row.put("department", ProfileBulk.preferDeeperDepartment(row.optString("department", ""), value));
+                } else {
+                    row.put(target, value);
+                }
+            }
+            // 若接口返回了 leader_id 但未返回 leader 显示名，从本地花名册直接反解直属上级姓名。
+            if (row.optString("leader", "").trim().isEmpty()) {
+                String lid = row.optString("leader_id", "").trim();
+                if (OrganizationApiCompat.validId(lid)) {
+                    JSONObject leaderRow = members.get(lid);
+                    String leaderName = leaderRow == null ? "" : leaderRow.optString("name", "").trim();
+                    if (!leaderName.isEmpty()) row.put("leader", leaderName);
+                }
             }
             if (row.optBoolean("is_resigned", false) && row.optLong("update_time", 0) > 0
                     && row.optLong("resigned_at", 0) <= 0)
@@ -621,6 +844,7 @@ final class OrganizationApiCollector {
             members.put(userId, row);
             row.put("profile_verified_at", System.currentTimeMillis());
             row.put("profile_update_time", row.optLong("update_time", 0));
+            row.put("profile_schema_version", PROFILE_SCHEMA_VERSION);
             dirtyMembers.add(userId);
         }
 
@@ -641,7 +865,7 @@ final class OrganizationApiCollector {
             } catch (Throwable ignored) { errors++; }
         }
 
-        void flush() {
+        void flush(boolean pushReplica) {
             if (!current(id)) return;
             try {
                 JSONArray rows = new JSONArray();
@@ -652,10 +876,9 @@ final class OrganizationApiCollector {
                     // 没有成功响应的历史 ID 不生成新记录或刷新其采集时间。
                     if (row.length() > 1) rows.put(row);
                 }
-                ProfileBulk.mergeApiRoster(rows, destination);
+                ProfileBulk.mergeApiRoster(rows, destination, pushReplica);
                 dirtyMembers.clear();
                 profilesSinceFlush = 0;
-                writeOrganizationReport(false);
             } catch (Throwable ignored) {
                 errors++;
                 android.util.Log.w(TAG, "写入 API 档案失败");
@@ -665,33 +888,66 @@ final class OrganizationApiCollector {
         void finish() {
             if (!current(id)) return;
             if (expectedMemberCount >= 0 && rosterIds.size() != expectedMemberCount) {
-                errors++;
-                android.util.Log.w(TAG, "组织人数未对齐：接口报告=" + expectedMemberCount + "，去重组织成员=" + rosterIds.size());
+                android.util.Log.w(TAG, "组织人数未完全对齐：接口报告=" + expectedMemberCount + "，去重组织成员=" + rosterIds.size());
             }
             for (String uid : members.keySet()) {
                 if (members.get(uid).has("is_resigned")) continue;
                 if (rosterIds.contains(uid)) rosterStatusUnknown++;
                 else historicalStatusUnknown++;
             }
-            errors += rosterStatusUnknown;
-            // 祖先可能晚于子部门发现，最终按完整部门索引重新生成所有归属路径。
             dirtyMembers.addAll(rosterIds);
-            flush();
-            try { com.chekayo.feishuantirecall.EmploymentEvents.completed(destination, errors == 0); }
-            catch (Exception ignored) { errors++; }
+            flush(false);
+            if (!fastCompleted && !fatalDeptError && !rosterIds.isEmpty()) {
+                boolean cleanRoster = !exceededLimit && deptFailures == 0 && basicFailures == 0;
+                try {
+                    JSONObject allProfiles = destination.isFile()
+                            ? new JSONObject(readSnapshot(destination)) : new JSONObject();
+                    com.chekayo.feishuantirecall.EmploymentEvents.completedFastPath(
+                            destination, allProfiles, rosterIds, cleanRoster);
+                } catch (Exception ignored) {
+                    errors++;
+                }
+            }
             writeOrganizationReport(true);
+            writeSyncProgress("idle", true);
             com.chekayo.feishuantirecall.ArchiveSync.pushAll();
             checkpointFile().delete();
             finished = true;
-            String summary = "组织采集" + (errors == 0 ? "完成" : "部分完成") + "：部门=" + departmentNodes.size()
+            String summary = "组织采集" + (errors == 0 && detailErrors == 0 ? "完成" : "部分完成")
+                    + "：部门=" + departmentNodes.size()
                     + "，部门页=" + departmentCount + "，当前组织成员=" + rosterIds.size() + "，档案成员=" + members.size()
-                    + "，旧档案合并=" + importedLegacy + "，详情跳过=" + skippedSmsProfiles
-                    + "，当前状态待核验=" + rosterStatusUnknown + "，历史状态待核验=" + historicalStatusUnknown
+                    + "，详情缓存复用=" + cachedProfiles + "，详情补齐=" + profileIndex + "/" + profileIds.size()
+                    + "，详情跳过=" + skippedSmsProfiles
                     + "，异常=" + errors + (legacyReplicaUnavailable ? "，桌面历史档案暂不可用" : "");
             android.util.Log.i(TAG, summary);
             com.chekayo.feishuantirecall.Diag.w(summary);
             android.util.Log.i(TAG, "资料字段非空计数（仅字段名）=" + fieldCounts.toString());
             if (activeRun == this) activeRun = null;
+        }
+
+        void writeSyncProgress(String phase, boolean finished) {
+            if (!current(id)) return;
+            try {
+                File metaFile = new File(destination.getParentFile(), "archive_sync_meta.json");
+                JSONObject meta = metaFile.isFile() ? new JSONObject(readSnapshot(metaFile)) : new JSONObject();
+                long now = System.currentTimeMillis();
+                meta.put("phase", phase);
+                meta.put("updated_at", now);
+                meta.put("departments_done", Math.max(0, departmentCount - departments.size()));
+                meta.put("departments_total", departmentCount);
+                meta.put("remaining_department_pages", departments.size());
+                meta.put("roster_count", rosterIds.size());
+                meta.put("archive_count", members.size());
+                meta.put("basic_done", basicIndex);
+                meta.put("basic_total", basicIds.size());
+                meta.put("details_done", cachedProfiles + profileIndex);
+                meta.put("details_total", cachedProfiles + profileIds.size());
+                meta.put("details_pending", Math.max(0, profileIds.size() - profileIndex));
+                meta.put("details_skipped_100055", skippedSmsProfiles);
+                meta.put("errors", errors);
+                if (finished) meta.put("lastDetailAt", now);
+                atomicJson(metaFile, meta, 256 * 1024);
+            } catch (Throwable ignored) { }
         }
 
         void recordFailure(String stage, Throwable error) {
@@ -758,7 +1014,7 @@ final class OrganizationApiCollector {
                         .put("field_counts", new JSONObject(fieldCounts));
                 File file = new File(destination.getParentFile(), "organization_tree.json");
                 atomicJson(file, report, 16 * 1024 * 1024);
-                com.chekayo.feishuantirecall.ArchiveSync.pushToModule("organization_tree.json");
+                if (done) com.chekayo.feishuantirecall.ArchiveSync.pushToModule("organization_tree.json");
             } catch (Exception ignored) { errors++; android.util.Log.w(TAG, "写入组织结构报告失败"); }
         }
 
@@ -784,6 +1040,9 @@ final class OrganizationApiCollector {
                     .put("verified_ids", new JSONArray(verifiedIds)).put("basic_ids", new JSONArray(basicIds))
                     .put("local_legacy", localLegacy).put("remote_legacy", remoteLegacy).put("basic_index", basicIndex)
                     .put("basic_prepared", basicPrepared).put("basic_complete", basicComplete).put("legacy_merged", importedLegacy)
+                    .put("fast_completed", fastCompleted).put("fatal_dept_error", fatalDeptError)
+                    .put("exceeded_limit", exceededLimit).put("dept_failures", deptFailures)
+                    .put("basic_failures", basicFailures).put("detail_errors", detailErrors)
                     .put("legacy_replica_unavailable", legacyReplicaUnavailable)
                     .put("profiles_cached", cachedProfiles)
                     .put("profiles_skipped_100055", skippedSmsProfiles)
@@ -792,8 +1051,7 @@ final class OrganizationApiCollector {
         }
 
         boolean restore(JSONObject state) throws Exception {
-            if (scope == null || state.optInt("version") != 2 || !scope.key().equals(state.optString("owner"))
-                    || System.currentTimeMillis() - state.optLong("saved_at") > 24 * 60 * 60_000L) return false;
+            if (scope == null || state.optInt("version") != 2 || !scope.key().equals(state.optString("owner"))) return false;
             JSONArray queue = state.getJSONArray("queue"), seen = state.getJSONArray("seen"), ids = state.getJSONArray("profile_ids");
             JSONObject nodes = state.getJSONObject("nodes"), rows = state.getJSONObject("members");
             int index = state.getInt("profile_index");
@@ -818,7 +1076,11 @@ final class OrganizationApiCollector {
             if (state.getInt("basic_index") < 0 || state.getInt("basic_index") > basics.length()) return false;
             for (int i = 0; i < queue.length(); i++) {
                 JSONObject p = queue.getJSONObject(i);
-                departments.add(new DepartmentPage(p.getString("id"), p.optString("name"), p.optString("parent"), p.getInt("offset"), p.getInt("chatter")));
+                int off = p.optInt("offset");
+                int ch = p.optInt("chatter");
+                // 清理旧版 chatter_offset 死循环残留游标，改从真实分页 offset=100 续拉该部门剩余成员。
+                if (off == 0 && ch > 0) off = PAGE_SIZE;
+                departments.add(new DepartmentPage(p.getString("id"), p.optString("name"), p.optString("parent"), off, 0));
             }
             for (int i = 0; i < seen.length(); i++) seenDepartmentPages.add(seen.getString(i));
             for (String key : keys(nodes)) departmentNodes.put(key, nodes.getJSONObject(key));
@@ -832,6 +1094,9 @@ final class OrganizationApiCollector {
             for (int i = 0; i < basics.length(); i++) basicIds.add(basics.getString(i));
             localLegacy = locals; remoteLegacy = remotes; basicIndex = state.getInt("basic_index");
             basicPrepared = state.optBoolean("basic_prepared"); basicComplete = state.optBoolean("basic_complete");
+            fastCompleted = state.optBoolean("fast_completed"); fatalDeptError = state.optBoolean("fatal_dept_error");
+            exceededLimit = state.optBoolean("exceeded_limit"); deptFailures = state.optInt("dept_failures");
+            basicFailures = state.optInt("basic_failures"); detailErrors = state.optInt("detail_errors");
             importedLegacy = state.optInt("legacy_merged"); expectedMemberCount = state.optInt("expected_member_count", -1);
             legacyReplicaUnavailable = state.optBoolean("legacy_replica_unavailable");
             cachedProfiles = state.optInt("profiles_cached");
@@ -859,12 +1124,19 @@ final class OrganizationApiCollector {
 
         boolean pauseIfNeeded() {
             if (android.os.SystemClock.elapsedRealtime() - segmentStarted < RUN_TIMEOUT_MS) return false;
-            flush(); saveCheckpoint();
-            // 队列未完成时不建立离职基线；保留本轮 Run，下一段从同一游标继续。
+            flush(false);
+            saveCheckpoint();
+            writeSyncProgress(fastCompleted ? "slow_details" : (departments.isEmpty() ? "fast_basic" : "fast_departments"), false);
+            com.chekayo.feishuantirecall.ArchiveSync.pushAll();
             segmentStarted = android.os.SystemClock.elapsedRealtime();
             android.util.Log.i(TAG, "组织采集分段继续：剩余部门页=" + departments.size() + "，已发现成员=" + members.size()
                     + "，已读取资料=" + profileIndex);
-            handler.postDelayed(new Runnable() { @Override public void run() { nextDepartment(); } }, 2000L);
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (fastCompleted) startProfiles();
+                    else nextDepartment();
+                }
+            }, 2000L);
             return true;
         }
     }
@@ -893,8 +1165,21 @@ final class OrganizationApiCollector {
             @Override public void run() {
                 if (!current(run.id)) return;
                 if (skipSmsProfile(commandName, run.lastErrorCode)) {
-                    // 100055：需要发短信但没有 mobile。按用户要求跳过，不补传手机号，不重试此成员详情。
+                    // 100055：需要发短信但没有 mobile。标记后跳过，除非 update_time 变化否则不再重试。
                     run.lastErrorCode = null; run.profileRequest = false; run.consecutiveProfileErrors = 0;
+                    int idx = run.profileIndex - 1;
+                    if (idx >= 0 && idx < run.profileIds.size()) {
+                        String uid = run.profileIds.get(idx);
+                        JSONObject row = run.members.get(uid);
+                        if (row != null) {
+                            try {
+                                row.put("profile_sms_skipped_at", System.currentTimeMillis());
+                                row.put("profile_update_time", row.optLong("update_time", 0));
+                                row.put("profile_schema_version", PROFILE_SCHEMA_VERSION);
+                                run.dirtyMembers.add(uid);
+                            } catch (Exception ignored) { }
+                        }
+                    }
                     int count = ++run.skippedSmsProfiles;
                     if (count == 1 || count % 20 == 0)
                         android.util.Log.i(TAG, "成员详情需要短信但未设置手机号（100055），已跳过，累计=" + count);
@@ -912,20 +1197,26 @@ final class OrganizationApiCollector {
                     com.chekayo.feishuantirecall.Diag.w("组织采集: " + warn);
                 }
                 run.lastErrorCode = null;
-                if ("GET_SUBORDINATE_DEPARTMENTS".equals(commandName)) run.finish();
-                else if ("GET_DEPARTMENT_COMBINE_CHAT".equals(commandName)) {
+                if ("GET_SUBORDINATE_DEPARTMENTS".equals(commandName)) {
+                    run.fatalDeptError = true;
+                    run.finish();
+                } else if ("GET_DEPARTMENT_COMBINE_CHAT".equals(commandName)) {
+                    run.deptFailures++;
                     run.departmentRequest = false;
                     run.nextDepartment();
                 } else if ("MGET_CHATTERS".equals(commandName)) {
+                    run.basicFailures++;
                     run.basicRequest = false;
-                    handler.postDelayed(new Runnable() { @Override public void run() { run.nextBasicProfiles(); } }, PROFILE_DELAY_MS);
+                    handler.postDelayed(new Runnable() { @Override public void run() { run.nextBasicProfiles(); } }, BASIC_DELAY_MS);
                 } else {
+                    run.detailErrors++;
                     run.profileRequest = false;
-                    // 某些部门成员只有基础信息可见，单人资料拒绝不能截断后面的成员。
+                    // 某些部门成员只有基础信息可见，单人资料拒绝不能截断后面的成员，也不影响已建成的基线。
                     run.consecutiveProfileErrors++;
+                    long delay = profileBackoffDelay(run.consecutiveProfileErrors);
                     handler.postDelayed(new Runnable() {
                         @Override public void run() { run.startProfiles(); }
-                    }, run.consecutiveProfileErrors % 20 == 0 ? 5000L : PROFILE_DELAY_MS);
+                    }, delay);
                 }
             }
         };
@@ -1037,23 +1328,45 @@ final class OrganizationApiCollector {
         for (String item : list.split("\\s*;\\s*")) if (item.equals(path)) return true;
         return false;
     }
-    private static String profileKey(String key) {
-        if (ProfileBulk.SEC_DEPT.equals(key)) return "department";
-        if (ProfileBulk.SEC_JOBNO.equals(key)) return "employee_id";
-        if (ProfileBulk.SEC_TITLE.equals(key)) return "position";
-        if (ProfileBulk.SEC_LEADER.equals(key)) return "leader";
+    private static String i18nString(Object value) {
+        if (value == null) return "";
+        if (value instanceof String) return ((String) value).trim();
+        Object i18n = field(value, "i18n_vals");
+        if (i18n instanceof java.util.Map) {
+            java.util.Map<?, ?> map = (java.util.Map<?, ?>) i18n;
+            for (String lang : new String[] {"zh_cn", "zh-cn", "zh_CN", "zh_hk", "zh_tw"}) {
+                Object v = map.get(lang);
+                if (v != null && !String.valueOf(v).trim().isEmpty()) return String.valueOf(v).trim();
+            }
+        }
+        String def = string(field(value, "default_val")).trim();
+        if (!def.isEmpty()) return def;
+        if (i18n instanceof java.util.Map) {
+            for (Object v : ((java.util.Map<?, ?>) i18n).values()) {
+                if (v != null && !String.valueOf(v).trim().isEmpty()) return String.valueOf(v).trim();
+            }
+        }
         return "";
+    }
+    private static long profileBackoffDelay(int consecutiveErrors) {
+        if (consecutiveErrors <= 0) return PROFILE_DELAY_MS;
+        if (consecutiveErrors == 1) return 1500L;
+        if (consecutiveErrors <= 3) return 3000L;
+        return 5000L;
     }
     private static boolean validDepartmentId(String id) { return "0".equals(id) || OrganizationApiCompat.validId(id); }
     private static boolean isBot(Object chatter) {
         String type = string(field(chatter, "type"));
         return "BOT".equals(type) || "2".equals(type);
     }
-    private static boolean reusableProfile(JSONObject cached, JSONObject current, long now) {
+    /** 增量详情复用判定：仅当前 schema 版本已采过详情（或已确认 100055）且 update_time 未前进时跳过。 */
+    private static boolean reusableProfile(JSONObject cached, JSONObject current) {
         if (cached == null) return false;
-        long at = cached.optLong("profile_verified_at");
-        if (at <= 0 || now < at || now - at >= PROFILE_CACHE_MS) return false;
-        long latest = current.optLong("update_time"), previous = cached.optLong("profile_update_time");
+        if (cached.optInt("profile_schema_version", 0) < PROFILE_SCHEMA_VERSION) return false;
+        long verifiedAt = Math.max(cached.optLong("profile_verified_at", 0), cached.optLong("profile_sms_skipped_at", 0));
+        if (verifiedAt <= 0) return false;
+        long latest = current.optLong("update_time", 0);
+        long previous = cached.optLong("profile_update_time", 0);
         if (latest > 0 && previous <= 0) return false;
         return epochMillis(latest) <= epochMillis(previous);
     }

@@ -1233,6 +1233,133 @@ public final class ArchiveMigrationRegressionTest {
                 "profile route accepts new user-profile generations without selecting bot or unrelated pages");
     }
 
+    static void organizationDynamicsAndTwoPhaseSyncMeta() throws Exception {
+        File files = newTempDir("org-dynamics");
+        try {
+            ArchiveScope scope = new ArchiveScope("com.ss.android.lark", "70055", "90055", 1L);
+            ArchiveScopeStore.ensure(files, scope);
+            File dir = scope.directory(files);
+            File profilesFile = new File(dir, "profiles.json");
+
+            // 1. Initial baseline fast path: seeds 2 active members + 1 historical resigned -> 0 events emitted
+            JSONObject initial = new JSONObject()
+                    .put("501", new JSONObject().put("id", "501").put("name", "甲同事").put("tenant_id", scope.tenant)
+                            .put("chatter_type", 1).put("is_resigned", false).put("department", "研发一部")
+                            .put("position", "工程师").put("api_at", 1710000000000L))
+                    .put("502", new JSONObject().put("id", "502").put("name", "乙同事").put("tenant_id", scope.tenant)
+                            .put("chatter_type", 1).put("is_resigned", false).put("api_at", 1710000000000L))
+                    .put("503", new JSONObject().put("id", "503").put("name", "丙前辈").put("tenant_id", scope.tenant)
+                            .put("chatter_type", 1).put("is_resigned", true).put("api_at", 1710000000000L));
+            writeText(profilesFile, initial.toString());
+            Set<String> r1 = new HashSet<String>(Arrays.asList("501", "502"));
+            EmploymentEvents.completedFastPath(profilesFile, initial, r1, true);
+            check(EmploymentEvents.pendingSummary(dir).isEmpty(),
+                    "initial fast-path baseline must emit zero events");
+            check(ArchiveScopeStore.read(new File(dir, "archive_sync_meta.json")).optBoolean("baselineComplete", false),
+                    "completedFastPath marks baselineComplete=true immediately without slow-path details");
+
+            // 2. Slow-path fills empty department & position for 502 -> must NOT trigger false dept/position change
+            JSONArray slowFill = new JSONArray().put(new JSONObject()
+                    .put("id", "502").put("name", "乙同事").put("tenant_id", scope.tenant)
+                    .put("chatter_type", "1").put("is_resigned", false)
+                    .put("department", "平台部").put("position", "产品经理")
+                    .put("update_time", "1710000100"));
+            ProfileBulk.mergeApiRoster(slowFill, profilesFile, false);
+            check(EmploymentEvents.pendingSummary(dir).isEmpty(),
+                    "filling empty department/position during slow-path must not emit false change events");
+
+            // 3. Subsequent fast path: 501 transfers dept + changes title, 502 resigns, 504 joins!
+            JSONArray nextBatch = new JSONArray()
+                    .put(new JSONObject().put("id", "501").put("name", "甲同事").put("tenant_id", scope.tenant)
+                            .put("chatter_type", "1").put("is_resigned", false)
+                            .put("department", "研发二部").put("position", "高级工程师")
+                            .put("update_time", "1710000200"))
+                    .put(new JSONObject().put("id", "502").put("name", "乙同事").put("tenant_id", scope.tenant)
+                            .put("chatter_type", "1").put("is_resigned", true)
+                            .put("update_time", "1710000300"))
+                    .put(new JSONObject().put("id", "504").put("name", "丁新同事").put("tenant_id", scope.tenant)
+                            .put("chatter_type", "1").put("is_resigned", false)
+                            .put("department", "研发一部").put("position", "测试工程师")
+                            .put("update_time", "1710000400"));
+            ProfileBulk.mergeApiRoster(nextBatch, profilesFile, false);
+            JSONObject allAfter = ArchiveScopeStore.read(profilesFile);
+            Set<String> r2 = new HashSet<String>(Arrays.asList("501", "504"));
+            EmploymentEvents.completedFastPath(profilesFile, allAfter, r2, true);
+
+            EmploymentEvents.PendingSummary summary = EmploymentEvents.pendingSummary(dir);
+            check(summary.total == 4
+                            && summary.resigned == 1
+                            && summary.joined == 1
+                            && summary.deptChanged == 1
+                            && summary.positionChanged == 1,
+                    "subsequent fast path records resigned(1), joined(1), dept_changed(1), position_changed(1): got "
+                            + summary.total + "/" + summary.resigned + "/" + summary.joined + "/"
+                            + summary.deptChanged + "/" + summary.positionChanged);
+            String banner = summary.bannerText();
+            check(banner.contains("1 离职") && banner.contains("2 调岗") && banner.contains("1 入职"),
+                    "bannerText summarizes all unread dynamics cleanly: " + banner);
+
+            List<JSONObject> history501 = EmploymentEvents.loadEventsForMember(dir, "501");
+            check(history501.size() == 2, "member 501 personal change history has dept + position events");
+
+            EmploymentEvents.acknowledgeAll(dir);
+            check(EmploymentEvents.pendingSummary(dir).isEmpty()
+                            && EmploymentEvents.loadEvents(dir).size() == 4,
+                    "acknowledgeAll clears unread badge while retaining event timeline");
+
+            // 4. Sync status formatting & ArchiveOptions defaults
+            check(new ArchiveOptions(ArchiveOptions.DEFAULT_MINUTES).formatInterval().equals("每 6 小时")
+                            && new ArchiveOptions(ArchiveOptions.MANUAL_ONLY).formatInterval().equals("仅手动刷新")
+                            && !new ArchiveOptions(ArchiveOptions.MANUAL_ONLY).isAutoEnabled(),
+                    "ArchiveOptions formats 6h default and manual-only mode");
+            JSONObject progMeta = new JSONObject().put("phase", "fast_departments")
+                    .put("departments_done", 300).put("departments_total", 641).put("roster_count", 692);
+            check(ArchiveSettings.formatSyncSubtitle(scope, progMeta, false, true).contains("300/641"),
+                    "sync subtitle reports live department progress");
+            check(ArchiveSettings.formatArchiveSummary(692, 692, 42, 3).contains("3 条未读动态"),
+                    "archive summary surfaces unread dynamics count");
+
+            // 5. Profile field mapping (B-POSITION/B-EMPLOYEEID/B-CITY/B-STATION/B-PHONE + i18n_names) & flat()
+            check("position".equals(ProfileBulk.resolveProfileFieldTarget("B-POSITION", ""))
+                            && "position".equals(ProfileBulk.resolveProfileFieldTarget("C-999", "岗位"))
+                            && "leader".equals(ProfileBulk.resolveProfileFieldTarget("C-888", "汇报对象"))
+                            && "employee_id".equals(ProfileBulk.resolveProfileFieldTarget("B-EMPLOYEEID", ""))
+                            && "city".equals(ProfileBulk.resolveProfileFieldTarget("B-CITY", ""))
+                            && "station".equals(ProfileBulk.resolveProfileFieldTarget("B-STATION", ""))
+                            && "phone".equals(ProfileBulk.resolveProfileFieldTarget("B-PHONE", "")),
+                    "resolveProfileFieldTarget supports Feishu 8.x standard keys and i18n_names semantic fallback");
+
+            check("高级工艺师".equals(ProfileBulk.flat("{\"text\":{\"i18n_vals\":{\"zh_cn\":\"高级工艺师\"}}}"))
+                            && "张三 / 李四".equals(ProfileBulk.flat("{\"href_list\":[{\"title\":{\"default_val\":\"张三\"}},{\"title\":{\"i18n_vals\":{\"zh_cn\":\"李四\"}}}]}"))
+                            && "研发中心 / 平台组".equals(ProfileBulk.flat("{\"text_list\":[{\"text\":{\"default_val\":\"研发中心\"}},{\"text\":{\"default_val\":\"平台组\"}}]}"))
+                            && "+86 13800000000".equals(ProfileBulk.flat("{\"country_code\":\"+86\",\"number\":\"13800000000\"}")),
+                    "ProfileBulk.flat parses i18n_vals, href_list, text_list, and country_code phone values");
+
+            check("集团/事业部/研发中心/平台组".equals(
+                            ProfileBulk.preferDeeperDepartment("集团/事业部/研发中心/平台组", "平台组"))
+                            && "集团/事业部/研发中心/平台组".equals(
+                            ProfileBulk.preferDeeperDepartment("平台组", "集团/事业部/研发中心/平台组")),
+                    "preferDeeperDepartment forbids shallow single-level department from overwriting deeper path");
+
+            // 6. Strict unique leaf-department enrichment (no guessing for duplicate leaf names)
+            JSONObject treeNodes = new JSONObject()
+                    .put("10", new JSONObject().put("name", "集团").put("path", "集团"))
+                    .put("11", new JSONObject().put("name", "事业部甲").put("parent_id", "10").put("path", "集团/事业部甲"))
+                    .put("12", new JSONObject().put("name", "唯一工艺组").put("parent_id", "11").put("path", "集团/事业部甲/唯一工艺组"))
+                    .put("13", new JSONObject().put("name", "质量科").put("parent_id", "11").put("path", "集团/事业部甲/质量科"))
+                    .put("14", new JSONObject().put("name", "事业部乙").put("parent_id", "10").put("path", "集团/事业部乙"))
+                    .put("15", new JSONObject().put("name", "质量科").put("parent_id", "14").put("path", "集团/事业部乙/质量科"));
+            java.util.Map<String, JSONObject> deptMap = new java.util.HashMap<String, JSONObject>();
+            deptMap.put(scope.tenant, treeNodes);
+            ProfileDepartmentPaths paths = new ProfileDepartmentPaths(deptMap);
+            check("集团/事业部甲/唯一工艺组".equals(paths.resolveDisplayDepartment("唯一工艺组", scope.tenant))
+                            && "质量科".equals(paths.resolveDisplayDepartment("质量科", scope.tenant)),
+                    "resolveDisplayDepartment enriches strictly unique leaf names and leaves ambiguous names untouched");
+        } finally {
+            deleteTree(files);
+        }
+    }
+
     public static void main(String[] args) throws Throwable {
         dynamicSdkAndProfileRoutes();
         groupedProfilesUseDepartmentIdsAndDeduplicate();
@@ -1241,6 +1368,7 @@ public final class ArchiveMigrationRegressionTest {
         tenantAndAccountIsolationAndCrossFileConflicts();
         idempotencyDerivedSelfHealAndCorruptedLegacyFile();
         historicalBaselineDoesNotTriggerFalseResignationAlerts();
+        organizationDynamicsAndTwoPhaseSyncMeta();
         remoteLegacyCandidatesRequireLiveOrLocalProof();
         passportReadOwnerFallbacksTornReadAndDiagnostics();
         collectorCheckpointPreservesEarlyMigrationCount();

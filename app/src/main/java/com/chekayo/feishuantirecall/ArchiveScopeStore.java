@@ -8,7 +8,10 @@ import org.json.JSONObject;
 
 /** 接收端先接受有序的范围变更，再接受完全匹配范围的文件；文件传输不能切换当前账号。 */
 final class ArchiveScopeStore {
-    static final String[] JSON_FILES = {"profiles.json", "resigned_all.json", "employment_events.json", "organization_tree.json"};
+    static final String[] JSON_FILES = {
+            "profiles.json", "resigned_all.json", "employment_events.json",
+            "organization_tree.json", "archive_sync_meta.json"
+    };
 
     static synchronized boolean activate(File files, String source, ArchiveScope scope, long revision) throws Exception {
         if (source == null || !source.matches("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+")) throw new IllegalArgumentException();

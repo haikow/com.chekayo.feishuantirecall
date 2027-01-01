@@ -176,7 +176,6 @@ final class SettingsLifecycleTest {
         int maxConcurrentLoads;
         int totalLoads;
         int totalSaves;
-        Boolean lastSaveEnabled;
         Integer lastSaveInterval;
 
         @Override public void load(String previousRevision, String previousMessageRevision,
@@ -187,11 +186,9 @@ final class SettingsLifecycleTest {
             loads.add(callback);
         }
 
-        @Override public void saveOptions(Boolean enabled, Integer interval,
-                                          ArchiveSettings.SaveCallback callback) {
+        @Override public void saveOptions(int interval, ArchiveSettings.SaveCallback callback) {
             totalSaves++;
-            lastSaveEnabled = enabled;
-            lastSaveInterval = interval;
+            lastSaveInterval = Integer.valueOf(interval);
             saves.add(callback);
         }
 
@@ -218,7 +215,7 @@ final class SettingsLifecycleTest {
             FakeArchiveIo io = new FakeArchiveIo();
             ArchiveSettings archive = new ArchiveSettings(context, parent, notifications, true, timer, io);
 
-            check(io.totalLoads == 0 && timer.task == null && !archive.schedule.isEnabled(),
+            check(io.totalLoads == 0 && timer.task == null && !archive.frequency.isEnabled(),
                     "ArchiveSettings stays idle before attach");
 
             // 进入记录页（同时收到 attach 与 window visible）只触发一次读取。
@@ -227,21 +224,20 @@ final class SettingsLifecycleTest {
             check(io.totalLoads == 1, "entering records tab triggers exactly one load");
 
             ArchiveSettings.Snapshot snap1 = ArchiveSettings.Snapshot.withCounts(
-                    new ArchiveOptions(true, 30),
-                    "来源 com.ss.android.lark · 账号 1001 · 企业 t1",
-                    "on:1", "已启用 · 5 条", "fp-1", 12, 4, 100, 40);
+                    new ArchiveOptions(30),
+                    "上次更新 11:30 · 基线就绪 · 详情 40/40 · 点击刷新",
+                    "on:1", "已启用 · 5 条", "fp-1", 12, 4, 100, 40, 3);
             io.deliverSuccess(snap1);
-            check(archive.schedule.control.isChecked() && archive.schedule.isEnabled() && archive.frequency.isEnabled(),
-                    "snapshot binds switch and enables archive options");
-            check("30 分钟 · 默认 60 分钟".equals(archive.frequency.subtitle.getText().toString()),
+            check(archive.frequency.isEnabled(),
+                    "snapshot enables frequency row when resign is on");
+            check("每 30 分钟 · 默认 6 小时".equals(archive.frequency.subtitle.getText().toString()),
                     "snapshot binds frequency subtitle");
-            check("来源 com.ss.android.lark · 账号 1001 · 企业 t1".equals(archive.scope.subtitle.getText().toString()),
-                    "snapshot binds scope label");
+            check("上次更新 11:30 · 基线就绪 · 详情 40/40 · 点击刷新".equals(archive.syncStatus.subtitle.getText().toString()),
+                    "snapshot binds sync status label");
             check("已启用 · 5 条".equals(notifications.subtitle.getText().toString()),
                     "snapshot binds notification count");
-            check("12 人（当前账号 4 人）".equals(archive.resigned.subtitle.getText().toString())
-                    && "100 人（当前账号 40 人）".equals(archive.profiles.subtitle.getText().toString()),
-                    "snapshot binds both archive counts consistently");
+            check("100 人（当前 40）· 离职 12 · 3 条未读动态".equals(archive.archive.subtitle.getText().toString()),
+                    "snapshot binds unified archive summary with unread events");
             check(timer.task != null && timer.lastDelayMs == 4000L, "visible records tab schedules fallback poll");
 
             // 切走页面（detach）立即停止定时任务。
@@ -255,13 +251,13 @@ final class SettingsLifecycleTest {
             archive.setHostForeground(false);
             check(timer.task == null && !archive.scheduler.isActive(), "background stops timer");
             ArchiveSettings.Snapshot staleSnap = ArchiveSettings.Snapshot.withCounts(
-                    new ArchiveOptions(false, 90),
-                    "来源 stale · 账号 9999 · 企业 bad",
-                    "off", "未启用", "fp-stale", 999, 999, 999, 999);
+                    new ArchiveOptions(0),
+                    "尚未采集 · 点击立即刷新",
+                    "off", "未启用", "fp-stale", 999, 999, 999, 999, 99);
             io.deliverSuccess(staleSnap);
-            check(archive.schedule.control.isChecked()
-                    && "来源 com.ss.android.lark · 账号 1001 · 企业 t1".equals(archive.scope.subtitle.getText().toString())
-                    && "12 人（当前账号 4 人）".equals(archive.resigned.subtitle.getText().toString())
+            check("每 30 分钟 · 默认 6 小时".equals(archive.frequency.subtitle.getText().toString())
+                    && "上次更新 11:30 · 基线就绪 · 详情 40/40 · 点击刷新".equals(archive.syncStatus.subtitle.getText().toString())
+                    && "100 人（当前 40）· 离职 12 · 3 条未读动态".equals(archive.archive.subtitle.getText().toString())
                     && timer.task == null,
                     "stale snapshot after background does not update UI or restart timer");
 
@@ -269,8 +265,8 @@ final class SettingsLifecycleTest {
             archive.setHostForeground(true);
             check(io.totalLoads == 3, "returning foreground refreshes once");
             io.deliverSuccess(ArchiveSettings.Snapshot.withoutCounts(
-                    new ArchiveOptions(true, 30),
-                    "来源 com.ss.android.lark · 账号 1001 · 企业 t1", "on:1", null));
+                    new ArchiveOptions(30),
+                    "上次更新 11:30 · 基线就绪 · 详情 40/40 · 点击刷新", "on:1", null));
             check(timer.task != null, "foreground schedules fallback");
 
             parent.setVisibility(View.GONE);
@@ -280,47 +276,49 @@ final class SettingsLifecycleTest {
             archive.watcher.onHierarchyVisibilityChanged();
             check(io.totalLoads == 4, "restored visibility refreshes once");
             io.deliverSuccess(ArchiveSettings.Snapshot.withoutCounts(
-                    new ArchiveOptions(true, 30),
-                    "来源 com.ss.android.lark · 账号 1001 · 企业 t1", "on:1", null));
+                    new ArchiveOptions(30),
+                    "上次更新 11:30 · 基线就绪 · 详情 40/40 · 点击刷新", "on:1", null));
 
             archive.watcher.onWindowFocus(false);
             check(timer.task == null && !archive.scheduler.isActive(), "losing window focus stops timer");
             archive.watcher.onWindowFocus(true);
             check(io.totalLoads == 5, "regaining window focus refreshes once");
             io.deliverSuccess(ArchiveSettings.Snapshot.withoutCounts(
-                    new ArchiveOptions(true, 30),
-                    "来源 com.ss.android.lark · 账号 1001 · 企业 t1", "on:1", null));
+                    new ArchiveOptions(30),
+                    "上次更新 11:30 · 基线就绪 · 详情 40/40 · 点击刷新", "on:1", null));
 
-            // 保存期间离开页面不会丢失写请求；保存失败回滚并恢复可点击以支持重试。
-            archive.schedule.performClick();
-            check(io.totalSaves == 1 && Boolean.FALSE.equals(io.lastSaveEnabled)
-                    && !archive.schedule.isEnabled() && timer.task == null,
-                    "toggle save disables rows and pauses polling");
+            // 保存期间离开页面不会丢失写请求；保存失败保持原值并恢复可点击以支持重试。
+            archive.save(ArchiveOptions.MANUAL_ONLY);
+            check(io.totalSaves == 1 && Integer.valueOf(0).equals(io.lastSaveInterval)
+                    && !archive.frequency.isEnabled() && timer.task == null,
+                    "frequency save disables row and pauses polling");
             archive.watcher.onAttachChanged(false, false);
             check(io.saves.size() == 1, "leaving page does not cancel in-flight save");
             io.deliverSave(false, null);
-            check(archive.schedule.control.isChecked() && archive.schedule.isEnabled()
+            check("每 30 分钟 · 默认 6 小时".equals(archive.frequency.subtitle.getText().toString())
+                    && archive.frequency.isEnabled()
                     && io.totalLoads == 5 && timer.task == null,
-                    "failed save reverts value and re-enables control without polling offscreen");
+                    "failed save keeps previous value and re-enables control without polling offscreen");
 
             // 回到页面重试保存成功。
             archive.watcher.onAttachChanged(true, true);
             io.deliverSuccess(ArchiveSettings.Snapshot.withoutCounts(
-                    new ArchiveOptions(true, 30),
-                    "来源 com.ss.android.lark · 账号 1001 · 企业 t1", "on:1", null));
-            archive.schedule.performClick();
+                    new ArchiveOptions(30),
+                    "上次更新 11:30 · 基线就绪 · 详情 40/40 · 点击刷新", "on:1", null));
+            archive.save(ArchiveOptions.MANUAL_ONLY);
             check(io.totalSaves == 2, "failed save can be retried");
-            io.deliverSave(true, new ArchiveOptions(false, 30));
-            check(!archive.schedule.control.isChecked() && archive.schedule.isEnabled()
+            io.deliverSave(true, new ArchiveOptions(ArchiveOptions.MANUAL_ONLY));
+            check("仅手动刷新 · 默认 6 小时".equals(archive.frequency.subtitle.getText().toString())
+                    && archive.frequency.isEnabled()
                     && io.totalLoads == 7,
-                    "successful save updates row and triggers immediate refresh");
+                    "successful save updates frequency row and triggers immediate refresh");
 
             // 弹窗关闭后停止定时并丢弃后续结果。
             archive.close();
             check(timer.task == null && !archive.scheduler.isActive(), "close stops scheduler");
             io.deliverSuccess(staleSnap);
-            check(!archive.schedule.control.isChecked()
-                    && "来源 com.ss.android.lark · 账号 1001 · 企业 t1".equals(archive.scope.subtitle.getText().toString())
+            check("仅手动刷新 · 默认 6 小时".equals(archive.frequency.subtitle.getText().toString())
+                    && "上次更新 11:30 · 基线就绪 · 详情 40/40 · 点击刷新".equals(archive.syncStatus.subtitle.getText().toString())
                     && timer.task == null,
                     "closed ArchiveSettings discards late results");
             archive.onConfigUpdated();
@@ -381,7 +379,7 @@ final class SettingsLifecycleTest {
         archive.watcher.onAttachChanged(true, true);
         check(io.totalLoads == 1, "attached archive runs initial load once");
         io.deliverSuccess(ArchiveSettings.Snapshot.withoutCounts(
-                new ArchiveOptions(false, 60), "当前账号或企业尚未确认", "off", "未启用"));
+                new ArchiveOptions(ArchiveOptions.DEFAULT_MINUTES), "当前账号或企业尚未确认", "off", "未启用"));
 
         tabs.reload(context);
         workerQueue.remove(0).run();

@@ -246,13 +246,14 @@ public final class ArchiveSync {
     /** 后台消息存档（文本日志），供桌面统计条数。 */
     public static void pushNotifArchive() { pushToModule("notif_archive.txt"); }
 
-    /** 一次把当前范围的档案、离职名单、提醒事件及多账号历史快照推过去。 */
+    /** 一次把当前范围的档案、离职名单、组织动态、元数据及多账号历史快照推过去。 */
     public static boolean pushAll() {
         boolean profiles = pushToModule("profiles.json");
         boolean resigned = pushToModule("resigned_all.json");
         boolean events = pushToModule("employment_events.json");
         boolean organization = pushToModule("organization_tree.json");
+        boolean meta = pushToModule("archive_sync_meta.json");
         boolean history = pushHistorySnapshot(false);
-        return profiles && resigned && events && organization && history;
+        return profiles && resigned && events && organization && meta && history;
     }
 }
