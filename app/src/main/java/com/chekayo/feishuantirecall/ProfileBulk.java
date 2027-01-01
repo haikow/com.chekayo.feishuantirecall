@@ -30,13 +30,97 @@ import org.json.JSONObject;
 public class ProfileBulk {
 
     // section 标识 -> profiles.json 字段名 (与 ProfileCapture / 离职名单 UI 对齐)
-    public static final String SEC_DEPT   = "B-DEPARTMENT";
-    public static final String SEC_EMAIL  = "B-ENTERPRISE-EMAIL";
-    public static final String SEC_JOBNO  = "B-JOBNUMBER";
-    public static final String SEC_TITLE  = "B-JOB-TITLE";
-    public static final String SEC_LEADER = "B-LEADER";
-    public static final String SEC_PHONE  = "B-PHONE";
-    public static final String SEC_NICK   = "B-CHATGROUPNICKNAME";
+    public static final String SEC_DEPT     = "B-DEPARTMENT";
+    public static final String SEC_EMAIL    = "B-ENTERPRISE-EMAIL";
+    public static final String SEC_EMAIL_2  = "B-EMAIL";
+    public static final String SEC_JOBNO    = "B-JOBNUMBER";
+    public static final String SEC_EMPID    = "B-EMPLOYEEID";
+    public static final String SEC_TITLE    = "B-JOB-TITLE";
+    public static final String SEC_POSITION = "B-POSITION";
+    public static final String SEC_LEADER   = "B-LEADER";
+    public static final String SEC_PHONE    = "B-PHONE";
+    public static final String SEC_NICK     = "B-CHATGROUPNICKNAME";
+    public static final String SEC_CITY     = "B-CITY";
+    public static final String SEC_STATION  = "B-STATION";
+
+    /** 统一识别飞书标准字段键与企业自定义字段 i18n 展示名，返回 profiles.json 目标字段名。 */
+    public static String resolveProfileFieldTarget(String pbKey, String i18nLabel) {
+        if (pbKey != null && !pbKey.isEmpty()) {
+            if (SEC_DEPT.equals(pbKey)) return "department";
+            if (SEC_TITLE.equals(pbKey) || SEC_POSITION.equals(pbKey)) return "position";
+            if (SEC_JOBNO.equals(pbKey) || SEC_EMPID.equals(pbKey)) return "employee_id";
+            if (SEC_LEADER.equals(pbKey)) return "leader";
+            if (SEC_EMAIL.equals(pbKey) || SEC_EMAIL_2.equals(pbKey)) return "email";
+            if (SEC_PHONE.equals(pbKey)) return "phone";
+            if (SEC_NICK.equals(pbKey)) return "nickname";
+            if (SEC_CITY.equals(pbKey)) return "city";
+            if (SEC_STATION.equals(pbKey)) return "station";
+        }
+        if (i18nLabel != null && !i18nLabel.isEmpty()) {
+            String t = clean(i18nLabel);
+            String lower = t.toLowerCase(java.util.Locale.ROOT);
+            if ("职务".equals(t) || "岗位".equals(t) || "职位".equals(t) || "岗位名称".equals(t)
+                    || "职级".equals(t) || "职务名称".equals(t)
+                    || "job title".equals(lower) || "title".equals(lower) || "position".equals(lower)) {
+                return "position";
+            }
+            if ("直属上级".equals(t) || "上级".equals(t) || "汇报对象".equals(t) || "直接主管".equals(t)
+                    || "direct manager".equals(lower) || "manager".equals(lower) || "leader".equals(lower)) {
+                return "leader";
+            }
+            if ("工号".equals(t) || "员工编号".equals(t) || "员工id".equals(lower) || "员工 id".equals(lower)
+                    || "employee id".equals(lower) || "job number".equals(lower)) {
+                return "employee_id";
+            }
+            if ("部门".equals(t) || "所属部门".equals(t) || "组织架构".equals(t) || "department".equals(lower)) {
+                return "department";
+            }
+            if ("企业邮箱".equals(t) || "邮箱".equals(t) || "工作邮箱".equals(t)
+                    || "email".equals(lower) || "enterprise email".equals(lower)) {
+                return "email";
+            }
+            if ("手机号".equals(t) || "手机".equals(t) || "联系电话".equals(t) || "电话".equals(t)
+                    || "phone".equals(lower) || "mobile".equals(lower)) {
+                return "phone";
+            }
+            if ("城市".equals(t) || "所在城市".equals(t) || "工作城市".equals(t) || "工作地点".equals(t)
+                    || "办公地点".equals(t) || "city".equals(lower) || "work location".equals(lower)) {
+                return "city";
+            }
+            if ("工位".equals(t) || "座位".equals(t) || "座位号".equals(t)
+                    || "station".equals(lower) || "seat".equals(lower) || "desk".equals(lower)) {
+                return "station";
+            }
+        }
+        return "";
+    }
+
+    /** 计算部门路径最大层级深度，防止单级末级名覆盖已有的完整多级路径。 */
+    public static int departmentDepth(String dept) {
+        if (dept == null) return 0;
+        String s = clean(dept);
+        if (s.isEmpty()) return 0;
+        int best = 0;
+        for (String path : s.split("[;；]")) {
+            String trimmed = path.trim();
+            if (trimmed.isEmpty()) continue;
+            int depth = 0;
+            for (String part : trimmed.split("/")) {
+                if (!part.trim().isEmpty()) depth++;
+            }
+            if (depth > best) best = depth;
+        }
+        return best;
+    }
+
+    /** 非权威来源（如单人资料卡 B-DEPARTMENT）禁止用更浅的部门路径覆盖已有更深路径。 */
+    public static String preferDeeperDepartment(String existing, String incoming) {
+        String cur = clean(existing);
+        String next = clean(incoming);
+        if (next.isEmpty()) return cur;
+        if (cur.isEmpty()) return next;
+        return departmentDepth(next) >= departmentDepth(cur) ? next : cur;
+    }
 
     /** 解析 JSONL, 批量并入 profiles.json。返回本次处理的行数。 */
     public static int merge(File jsonl, File profilesJson) throws Exception {
@@ -53,6 +137,11 @@ public class ProfileBulk {
 
     /** 合并 SDK 通讯录响应，保留成员状态与聊天者更新时刻；离职者以 update_time 作为离职时间。 */
     public static int mergeApiRoster(JSONArray rows, File profilesJson) throws Exception {
+        return mergeApiRoster(rows, profilesJson, true);
+    }
+
+    /** 合并 SDK 通讯录响应；pushReplica=false 用于大组织中间分批落盘，避免每次 flush 重复跨进程推送大文件。 */
+    public static int mergeApiRoster(JSONArray rows, File profilesJson, boolean pushReplica) throws Exception {
         if (rows == null || rows.length() == 0) return 0;
         HashMap<String, Integer> tenantCounts = new HashMap<String, Integer>();
         for (int i = 0; i < rows.length(); i++) {
@@ -77,7 +166,8 @@ public class ProfileBulk {
             JSONObject all = profilesJson.exists() && profilesJson.length() > 0
                     ? new JSONObject(readFile(profilesJson)) : new JSONObject();
             pruneCorruptedEntries(all);
-            JSONObject before = new JSONObject(all.toString());
+            boolean needObserve = EmploymentEvents.hasBaseline(profilesJson.getParentFile());
+            JSONObject before = needObserve ? new JSONObject(all.toString()) : null;
             for (int i = 0; i < rows.length(); i++) {
                 JSONObject row = rows.optJSONObject(i);
                 if (row == null || isExcludedFromArchive(row, homeTenant)) continue;
@@ -86,11 +176,21 @@ public class ProfileBulk {
                 JSONObject rec = all.optJSONObject(uid);
                 if (rec == null) rec = new JSONObject();
                 rec.put("id", uid);
+                boolean hasAuthoritativeDeptPaths = row.optJSONArray("department_paths") != null
+                        && row.optJSONArray("department_paths").length() > 0;
                 for (String key : new String[] {"name", "en_us_name", "alias", "another_name", "tenant_id",
-                        "department", "email", "employee_id", "position", "leader", "leader_id",
-                        "phone", "nickname"}) {
+                        "email", "employee_id", "position", "leader", "leader_id",
+                        "phone", "nickname", "city", "station"}) {
                     String value = clean(row.optString(key, ""));
                     if (isPrintableText(value)) rec.put(key, value);
+                }
+                String incomingDept = clean(row.optString("department", ""));
+                if (isPrintableText(incomingDept)) {
+                    if (hasAuthoritativeDeptPaths) {
+                        rec.put("department", incomingDept);
+                    } else {
+                        rec.put("department", preferDeeperDepartment(rec.optString("department", ""), incomingDept));
+                    }
                 }
                 for (String key : new String[] {"department_ids", "department_paths"}) {
                     JSONArray values = row.optJSONArray(key);
@@ -100,6 +200,13 @@ public class ProfileBulk {
                 if (row.optLong("basic_verified_at") > 0) rec.put("basic_verified_at", row.optLong("basic_verified_at"));
                 if (row.optLong("profile_verified_at") > 0) {
                     rec.put("profile_verified_at", row.optLong("profile_verified_at"));
+                    rec.put("profile_update_time", row.optLong("profile_update_time"));
+                }
+                if (row.optInt("profile_schema_version", 0) > rec.optInt("profile_schema_version", 0)) {
+                    rec.put("profile_schema_version", row.optInt("profile_schema_version"));
+                }
+                if (row.optLong("profile_sms_skipped_at") > 0) {
+                    rec.put("profile_sms_skipped_at", row.optLong("profile_sms_skipped_at"));
                     rec.put("profile_update_time", row.optLong("profile_update_time"));
                 }
                 String tenant = row.optString("tenant_id", "").trim();
@@ -126,12 +233,14 @@ public class ProfileBulk {
                 all.put(uid, rec);
                 saved++;
             }
-            EmploymentEvents.observe(profilesJson, before, all);
-            writeAtomic(profilesJson, all.toString(1));
+            if (needObserve) EmploymentEvents.observe(profilesJson, before, all);
+            writeAtomic(profilesJson, all.toString());
             ResignedArchive.update(profilesJson, all);
         }
-        ArchiveSync.pushProfiles();
-        ArchiveSync.pushResigned();
+        if (pushReplica) {
+            ArchiveSync.pushProfiles();
+            ArchiveSync.pushResigned();
+        }
         return saved;
     }
 
@@ -451,35 +560,111 @@ public class ProfileBulk {
         return s.replaceAll("[\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]", "").trim();
     }
 
-    // ── 值化简: 3.7 的 JSON 值 -> 可读文本 ──
+    // ── 值化简: 3.7 / field_orders 的 JSON 值 -> 可读文本 ──
     public static String flat(String js) {
         if (js == null || js.isEmpty()) return "";
         String out = "";
         try {
             JSONObject o = new JSONObject(js);
             if (o.has("department_paths")) {         // 部门: 多路径 -> "总部/研发中心/软件组 ; ..."
-                JSONArray ps = o.getJSONArray("department_paths");
+                JSONArray ps = o.optJSONArray("department_paths");
                 StringBuilder all = new StringBuilder();
-                for (int i = 0; i < ps.length(); i++) {
-                    JSONArray nodes = ps.getJSONObject(i).optJSONArray("department_nodes");
-                    StringBuilder one = new StringBuilder();
-                    if (nodes != null) for (int j = 0; j < nodes.length(); j++) {
-                        String nm = dv(nodes.getJSONObject(j).optJSONObject("department_name"));
-                        if (nm != null && !nm.isEmpty()) { if (one.length() > 0) one.append('/'); one.append(nm); }
+                if (ps != null) {
+                    for (int i = 0; i < ps.length(); i++) {
+                        JSONObject pathObj = ps.optJSONObject(i);
+                        JSONArray nodes = pathObj == null ? null : pathObj.optJSONArray("department_nodes");
+                        StringBuilder one = new StringBuilder();
+                        if (nodes != null) {
+                            for (int j = 0; j < nodes.length(); j++) {
+                                JSONObject node = nodes.optJSONObject(j);
+                                String nm = node == null ? null : dv(node.optJSONObject("department_name"));
+                                if (nm == null || nm.isEmpty()) nm = node == null ? null : clean(node.optString("department_name", ""));
+                                if (nm != null && !nm.isEmpty()) {
+                                    if (one.length() > 0) one.append('/');
+                                    one.append(nm);
+                                }
+                            }
+                        }
+                        if (one.length() > 0) {
+                            if (all.length() > 0) all.append(" ; ");
+                            all.append(one);
+                        }
                     }
-                    if (one.length() > 0) { if (all.length() > 0) all.append(" ; "); all.append(one); }
                 }
                 out = clean(all.toString());
-            } else if (o.has("title"))  out = clean(dv(o.optJSONObject("title")));
-            else if (o.has("text"))     out = clean(dv(o.optJSONObject("text")));
-            else if (o.has("number"))   out = clean(o.optString("number", ""));
-            else out = "";
+            } else if (o.has("text_list")) {
+                out = joinJsonArrayText(o.optJSONArray("text_list"), "text");
+            } else if (o.has("href_list")) {
+                out = joinJsonArrayText(o.optJSONArray("href_list"), "title");
+            } else if (o.has("title")) {
+                out = clean(dv(o.optJSONObject("title")));
+                if (out.isEmpty()) out = clean(o.optString("title", ""));
+            } else if (o.has("text")) {
+                out = clean(dv(o.optJSONObject("text")));
+                if (out.isEmpty()) out = clean(o.optString("text", ""));
+            } else if (o.has("number")) {
+                String num = clean(o.optString("number", ""));
+                String cc = clean(o.optString("country_code", ""));
+                if (!num.isEmpty()) {
+                    out = (!cc.isEmpty() && !num.startsWith("+") && !num.startsWith(cc))
+                            ? (cc + " " + num) : num;
+                }
+            } else if (o.has("phone_number")) {
+                out = clean(o.optString("phone_number", ""));
+            } else if (o.has("default_val") || o.has("i18n_vals")) {
+                out = clean(dv(o));
+            } else {
+                out = "";
+            }
         } catch (Throwable t) {
             out = clean(js);
         }
         return isPrintableText(out) ? out : "";
     }
-    static String dv(JSONObject x) { return x == null ? null : x.optString("default_val", null); }
+
+    private static String joinJsonArrayText(JSONArray arr, String nestedKey) {
+        if (arr == null || arr.length() == 0) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < arr.length(); i++) {
+            Object item = arr.opt(i);
+            String val = "";
+            if (item instanceof JSONObject) {
+                JSONObject jo = (JSONObject) item;
+                JSONObject nested = jo.optJSONObject(nestedKey);
+                if (nested != null) val = clean(dv(nested));
+                if (val.isEmpty()) val = clean(dv(jo));
+                if (val.isEmpty()) val = clean(jo.optString(nestedKey, ""));
+            } else if (item instanceof String) {
+                val = clean((String) item);
+            }
+            if (!val.isEmpty()) {
+                if (sb.length() > 0) sb.append(" / ");
+                sb.append(val);
+            }
+        }
+        return sb.toString();
+    }
+
+    static String dv(JSONObject x) {
+        if (x == null) return null;
+        JSONObject i18n = x.optJSONObject("i18n_vals");
+        if (i18n != null) {
+            for (String lang : new String[] {"zh_cn", "zh-cn", "zh_CN", "zh_hk", "zh_tw"}) {
+                String v = clean(i18n.optString(lang, ""));
+                if (!v.isEmpty()) return v;
+            }
+        }
+        String def = clean(x.optString("default_val", ""));
+        if (!def.isEmpty()) return def;
+        if (i18n != null) {
+            Iterator<String> it = i18n.keys();
+            while (it.hasNext()) {
+                String v = clean(i18n.optString(it.next(), ""));
+                if (!v.isEmpty()) return v;
+            }
+        }
+        return null;
+    }
 
     // ── 工具 ──
     static byte[] hex(String s) {

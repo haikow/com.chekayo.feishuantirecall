@@ -44,12 +44,13 @@ public final class HistoricalArchiveScanner {
     private static final String[] PROFILE_TEXT_FIELDS = {
             "name", "en_us_name", "alias", "another_name", "department",
             "position", "employee_id", "leader", "leader_id", "email",
-            "phone", "nickname", "company"
+            "phone", "nickname", "company", "city", "station"
     };
 
     private static final String[] RESIGNED_TEXT_FIELDS = {
             "name", "en_us_name", "tenant_id", "company", "department",
-            "position", "employee_id", "leader", "leader_id", "email", "phone"
+            "position", "employee_id", "leader", "leader_id", "email", "phone",
+            "city", "station"
     };
 
     public static final class ScopeOption {

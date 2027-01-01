@@ -43,8 +43,9 @@ public class Config {
     public static volatile String pubdownloadSubdir = "Lark";  // 公共下载子目录名 (空=直接 Download/; 默认 Download/Lark)
     public static volatile boolean updatebanner = true;  // 主页顶部更新横幅(有新版时提示)
     public static volatile int dismissedUpc = 0;         // 已忽略的更新 versionCode(× 关闭后记住, 不再唠叨)
-    public static volatile boolean blockaipeek = true;   // 屏蔽 AI 总结「消息速览」浮层（整条）
-    public static volatile boolean blockrelatedknowledge = true;  // 屏蔽消息中的「相关知识」AI推荐卡片
+    static final int PEEK_NATIVE = 0, PEEK_FOLDED = 1, PEEK_HIDDEN = 2;
+    static volatile int aiPeekMode = PEEK_FOLDED;                // AI 预览与速览：0=原生显示 1=原地展开收起 2=完全隐藏
+    public static volatile boolean suppressAiQuotaToast = false; // 屏蔽 AI 额度用完提示弹窗
     public static volatile boolean messageTimeAlways = false;
     public static volatile boolean messageTimeFormatting = false;
     public static volatile String messageTimePattern = MessageTimeFormat.DEFAULT;
@@ -411,9 +412,22 @@ public class Config {
         File f = pendingFile();
         if (f == null || !f.exists()) return;
         JSONObject saved = new JSONObject(read(f));
+        JSONObject valid = values();
         JSONObject pending = pendingEditsObj();
+        boolean pruned = false;
         Iterator<String> keys = saved.keys();
-        while (keys.hasNext()) { String key = keys.next(); if (!pending.has(key)) pending.put(key, saved.get(key)); }
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if ("updatedAt".equals(key) || "schema".equals(key) || !valid.has(key)) {
+                pruned = true;
+                continue;
+            }
+            if (!pending.has(key)) pending.put(key, saved.get(key));
+        }
+        if (pruned) {
+            if (pending.length() == 0) clearPendingEdits();
+            else persistPendingEdits();
+        }
     }
     private static void persistPendingEdits() throws Exception {
         File f = pendingFile();
@@ -432,6 +446,7 @@ public class Config {
         Context c = appContext;
         if (c == null || MODULE_PKG.equals(c.getPackageName())) return;
         try { RecallBubbleUi.schedule(); } catch (Throwable ignored) {}
+        try { AiPeekBlock.onConfigChanged(); } catch (Throwable ignored) {}
         try { RelatedKnowledgeBlock.onConfigChanged(); } catch (Throwable ignored) {}
         try { MessageTimeDisplay.onConfigChanged(); } catch (Throwable ignored) {}
         try {

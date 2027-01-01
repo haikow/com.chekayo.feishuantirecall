@@ -24,8 +24,8 @@ final class SettingsCodec {
             o.put("recallDisplayMode", recallDisplayMode);
             o.put("recallBorderColor", recallBorderColor);
             o.put("recallHintText", recallHintText);
-            o.put("blockaipeek", blockaipeek);
-            o.put("blockrelatedknowledge", blockrelatedknowledge);
+            o.put("aiPeekMode", aiPeekMode);
+            o.put("suppressAiQuotaToast", suppressAiQuotaToast);
             o.put("messageTimeAlways", messageTimeAlways);
             o.put("messageTimeFormatting", messageTimeFormatting);
             o.put("messageTimePattern", messageTimePattern);
@@ -58,6 +58,9 @@ final class SettingsCodec {
 
     static void validateBackup(JSONObject settings, long updatedAt) throws Exception {
         JSONObject merged = merge(settings, updatedAt);
+        // 速览显示偏好与额度提示开关可省略。填写时仍由 merge 校验类型，缺省值由 applyFields 统一处理。
+        merged.remove("aiPeekMode");
+        merged.remove("suppressAiQuotaToast");
         Iterator<String> keys = merged.keys();
         while (keys.hasNext()) {
             String key = keys.next();
@@ -88,8 +91,9 @@ final class SettingsCodec {
         recallDisplayMode = sanitizeRecallDisplayMode(o.optInt("recallDisplayMode", RECALL_MODE_COLOR));
         recallBorderColor = sanitizeRecallBorderColor(o.optString("recallBorderColor", DEFAULT_RECALL_BORDER_COLOR));
         recallHintText = sanitizeRecallHint(o.optString("recallHintText", "撤回了一条消息"));
-        blockaipeek = o.optBoolean("blockaipeek", true);
-        blockrelatedknowledge = o.optBoolean("blockrelatedknowledge", true);
+        int peek = o.optInt("aiPeekMode", PEEK_FOLDED);
+        aiPeekMode = peek == PEEK_NATIVE || peek == PEEK_HIDDEN ? peek : PEEK_FOLDED;
+        suppressAiQuotaToast = o.optBoolean("suppressAiQuotaToast", false);
         messageTimeAlways = o.optBoolean("messageTimeAlways", false);
         messageTimeFormatting = o.optBoolean("messageTimeFormatting", false);
         messageTimePattern = sanitizeTimePattern(o.optString("messageTimePattern", MessageTimeFormat.DEFAULT));

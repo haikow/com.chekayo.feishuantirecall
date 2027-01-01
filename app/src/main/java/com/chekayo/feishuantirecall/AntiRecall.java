@@ -237,13 +237,16 @@ public class AntiRecall {
         // ---- 0.5) 去除聊天水印: hook View.setForeground, 丢弃水印包的前景 drawable ----
         try { installWatermarkHook(); } catch (Throwable t) { HookBridge.log("[fucklark] watermark init failed: " + t); }
 
-        // ---- 0.55) 屏蔽输入框上方「消息速览」AI 总结小提示 ----
-        try { AiPeekBlock.install(); } catch (Throwable t) { HookBridge.log("[fucklark] ai peek init failed: " + t); }
+        // ---- 0.55) 输入框上方「消息速览 / AI 预览」的原地展开收起与隐藏 ----
+        try { AiPeekBlock.install(classLoader); } catch (Throwable t) { HookBridge.log("[fucklark] ai peek init failed: " + t); }
 
         try { MessageTimeDisplay.install(classLoader); } catch (Throwable t) { HookBridge.log("[fucklark] message time init failed: " + t); }
 
-        // ---- 0.56) 屏蔽消息中的「相关知识」AI 推荐卡片 ----
-        try { RelatedKnowledgeBlock.install(); } catch (Throwable t) { HookBridge.log("[fucklark] related knowledge init failed: " + t); }
+        // ---- 0.56) 消息下方「相关知识 / 豆包工作」预览条原地展开收起与隐藏 ----
+        try { RelatedKnowledgeBlock.install(classLoader); } catch (Throwable t) { HookBridge.log("[fucklark] related knowledge init failed: " + t); }
+
+        // ---- 0.57) 屏蔽聊天侧 AI 额度用完提示弹窗 ----
+        try { AiQuotaBlock.install(classLoader); } catch (Throwable t) { HookBridge.log("[fucklark] ai quota init failed: " + t); }
 
         // ---- 0.6) 解除文件/图片下载限制: 加密聊天禁另存 -> 强制放行(按签名定位, 抗混淆) ----
         try { FileDownloadUnlock.install(classLoader); } catch (Throwable t) { HookBridge.log("[fucklark] download unlock init failed: " + t); }

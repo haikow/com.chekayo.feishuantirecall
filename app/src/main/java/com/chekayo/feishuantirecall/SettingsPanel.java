@@ -17,48 +17,167 @@ import android.widget.Toast;
  */
 final class SettingsPanel {
     static final class Tabs {
+        interface ReloadHost {
+            void execute(Runnable task);
+            void load(Context app);
+            void postMain(Runnable task);
+        }
+
+        private static final ReloadHost DEFAULT_RELOAD_HOST = new ReloadHost() {
+            @Override public void execute(Runnable task) { ConfigSync.execute(task); }
+
+            @Override public void load(Context app) {
+                Config.setFilesDir(app.getFilesDir());
+                try { AccountPaths.bind(app, null); } catch (Exception ignored) { }
+                Config.loadAndAnnounce();
+            }
+
+            @Override public void postMain(Runnable task) { DataViews.MAIN.post(task); }
+        };
+
         private static final String[] NAMES = { "功能", "记录", "设置" };
         private final int[] offsets = new int[NAMES.length];
         private final ScrollView[] pages = new ScrollView[NAMES.length];
-        private final java.util.Map<String, Ui.ToggleRow> switches = new java.util.LinkedHashMap<>();
-        private final java.util.List<Runnable> bindings = new java.util.ArrayList<>();
+        final java.util.Map<String, Ui.ToggleRow> switches = new java.util.LinkedHashMap<String, Ui.ToggleRow>();
+        final java.util.List<Runnable> bindings = new java.util.ArrayList<Runnable>();
+        private final Object reloadLock = new Object();
+        private final ReloadHost reloadHost;
         private int selected;
-        private boolean closed;
-        private Runnable ready;
+        private volatile boolean closed;
+        private boolean reloadQueued;
+        private int loadedGeneration;
+        private int reloadGeneration;
+        private int publishGeneration;
+        private volatile boolean foreground = true;
+        private boolean deferArchiveUntilReload;
+        private ArchiveSettings archiveSettings;
+        Runnable ready;
 
         void close() {
-            closed = true;
+            ArchiveSettings archive;
+            synchronized (reloadLock) {
+                if (closed) return;
+                closed = true;
+                reloadGeneration++;
+                publishGeneration++;
+                deferArchiveUntilReload = false;
+                archive = archiveSettings;
+                archiveSettings = null;
+            }
             ready = null;
+            visible = null;
             switches.clear();
             bindings.clear();
+            java.util.Arrays.fill(pages, null);
+            if (archive != null) archive.close();
+        }
+
+        void setForeground(boolean active) {
+            if (closed) return;
+            foreground = active;
+            if (!active) deferArchiveUntilReload = false;
+            if (archiveSettings != null) {
+                archiveSettings.setHostForeground(active && !deferArchiveUntilReload);
+            }
+        }
+
+        void resumeAndReload(Context context) {
+            if (closed || context == null) return;
+            foreground = true;
+            deferArchiveUntilReload = true;
+            reload(context);
+        }
+
+        void attachArchive(ArchiveSettings archive) {
+            if (archive == null) return;
+            if (closed) {
+                archive.close();
+                return;
+            }
+            archiveSettings = archive;
+            archive.setHostForeground(isArchiveForeground());
+        }
+
+        boolean isArchiveForeground() {
+            return !closed && foreground && !deferArchiveUntilReload;
         }
 
         void reload(Context context) {
-            final Context app = context.getApplicationContext();
-            ConfigSync.execute(new Runnable() {
+            if (closed || !foreground || context == null) return;
+            Context resolved = context.getApplicationContext();
+            final Context app = resolved != null ? resolved : context;
+            synchronized (reloadLock) {
+                if (closed) return;
+                reloadGeneration++;
+                if (reloadQueued) return;
+                reloadQueued = true;
+            }
+            // 共享配置写入的串行队列。读取期间的新请求排在已有写入之后。
+            reloadHost.execute(new Runnable() {
                 @Override public void run() {
-                    Config.setFilesDir(app.getFilesDir());
-                    try { AccountPaths.bind(app, null); } catch (Exception ignored) { }
-                    Config.loadAndAnnounce();
-                    publish(null, null);
+                    final int token;
+                    synchronized (reloadLock) {
+                        reloadQueued = false;
+                        if (closed || !foreground) return;
+                        token = reloadGeneration;
+                    }
+                    try {
+                        reloadHost.load(app);
+                    } catch (RuntimeException failure) {
+                        android.util.Log.w("FeishuKit", "读取设置失败", failure);
+                    }
+                    publishInternal(null, null, token, true);
                 }
             });
         }
 
         private void publish(final Ui.ToggleRow changed, final String message) {
+            publishInternal(changed, message, -1, false);
+        }
+
+        private void publishInternal(final Ui.ToggleRow changed, final String message,
+                                     final int expectedReloadGen, final boolean fromReload) {
+            final int seq;
+            synchronized (reloadLock) {
+                if (closed) return;
+                if (fromReload && (!foreground || expectedReloadGen != reloadGeneration)) return;
+                seq = ++publishGeneration;
+                if (fromReload) loadedGeneration = expectedReloadGen;
+            }
             final org.json.JSONObject values = Config.values();
-            DataViews.MAIN.post(new Runnable() {
+            reloadHost.postMain(new Runnable() {
                 @Override public void run() {
-                    if (closed) return;
+                    if (closed || (fromReload && !foreground)) return;
                     if (changed != null) changed.saving(false);
-                    if (ready != null) {
-                        ready.run();
-                        ready = null;
+                    boolean stale;
+                    synchronized (reloadLock) {
+                        stale = seq != publishGeneration
+                                || (fromReload && expectedReloadGen != reloadGeneration);
                     }
-                    for (java.util.Map.Entry<String, Ui.ToggleRow> entry : switches.entrySet()) {
-                        if (values.has(entry.getKey())) entry.getValue().bind(values.optBoolean(entry.getKey()));
+                    if (!stale) {
+                        boolean hadReady = ready != null;
+                        if (ready != null) {
+                            Runnable callback = ready;
+                            ready = null;
+                            callback.run();
+                        }
+                        for (java.util.Map.Entry<String, Ui.ToggleRow> entry : switches.entrySet()) {
+                            if (values.has(entry.getKey())) entry.getValue().bind(values.optBoolean(entry.getKey()));
+                        }
+                        for (Runnable update : bindings) update.run();
+                        if (deferArchiveUntilReload) {
+                            boolean stillReloading;
+                            synchronized (reloadLock) { stillReloading = loadedGeneration != reloadGeneration; }
+                            if (!stillReloading) {
+                                deferArchiveUntilReload = false;
+                                if (archiveSettings != null && foreground) {
+                                    archiveSettings.setHostForeground(true);
+                                }
+                            }
+                        } else if (!hadReady && archiveSettings != null && foreground) {
+                            archiveSettings.onConfigUpdated();
+                        }
                     }
-                    for (Runnable update : bindings) update.run();
                     if (message != null) {
                         View source = changed != null ? changed : visible;
                         if (source != null) Toast.makeText(source.getContext(), message, Toast.LENGTH_SHORT).show();
@@ -71,6 +190,7 @@ final class SettingsPanel {
             Ui.ToggleRow row = Ui.switchRow(context, title, subtitle, value, new Ui.OnToggle() {
                 @Override public void on(final boolean enabled) {
                     final Ui.ToggleRow control = switches.get(key);
+                    if (control == null) return;
                     control.saving(true);
                     ConfigSync.execute(new Runnable() {
                         @Override public void run() {
@@ -91,6 +211,11 @@ final class SettingsPanel {
         private ScrollView visible;
 
         Tabs(android.os.Bundle saved) {
+            this(saved, DEFAULT_RELOAD_HOST);
+        }
+
+        Tabs(android.os.Bundle saved, ReloadHost reloadHost) {
+            this.reloadHost = reloadHost != null ? reloadHost : DEFAULT_RELOAD_HOST;
             if (saved == null) return;
             selected = saved.getInt("active_tab", 0);
             if (selected < 0 || selected >= NAMES.length) selected = 0;
@@ -171,6 +296,7 @@ final class SettingsPanel {
         bar.setVisibility(View.GONE);
         state.ready = new Runnable() {
             @Override public void run() {
+                if (state.closed) return;
                 page.removeView(loading);
                 bar.setVisibility(View.VISIBLE);
                 switchTab(ctx, page, standalone, tampered, tabs, state);
@@ -199,7 +325,7 @@ final class SettingsPanel {
             box.setOrientation(LinearLayout.VERTICAL);
             box.setPadding(Ui.dp(ctx, 16), Ui.dp(ctx, 4), Ui.dp(ctx, 16), Ui.dp(ctx, 16));
             if (index == 0) buildCore(ctx, box, tampered, state);
-            else if (index == 1) buildRecords(ctx, box, standalone);
+            else if (index == 1) buildRecords(ctx, box, standalone, state);
             else buildSettings(ctx, box, tampered, state);
             cached.addView(box);
             state.pages[index] = cached;
@@ -210,7 +336,9 @@ final class SettingsPanel {
         state.visible = scroll;
         final int offset = state.offsets[index];
         if (offset > 0) scroll.post(new Runnable() {
-            @Override public void run() { scroll.scrollTo(0, offset); }
+            @Override public void run() {
+                if (!state.closed && state.visible == scroll) scroll.scrollTo(0, offset);
+            }
         });
         for (int position = 0; position < tabs.length; position++) {
             boolean selected = position == index;
@@ -301,13 +429,11 @@ final class SettingsPanel {
                 "从系统通知留底后台被撤回的消息，可在「记录」查看（需开消息预览）",
                 Config.notifarchive, "notifarchive"));
         c1.addView(Ui.dividerRow(ctx));
-        c1.addView(state.toggle(ctx, "屏蔽消息速览",
-                "隐藏会话顶部的 AI 摘要",
-                Config.blockaipeek, "blockaipeek"));
+        c1.addView(peekModeRow(ctx, state));
         c1.addView(Ui.dividerRow(ctx));
-        c1.addView(state.toggle(ctx, "屏蔽相关知识",
-                "隐藏飞书 AI 在消息下方推荐的「相关知识」卡片",
-                Config.blockrelatedknowledge, "blockrelatedknowledge"));
+        c1.addView(state.toggle(ctx, "屏蔽 AI 额度用完提示",
+                "隐藏聊天侧 AI 额度用完后的升级提示弹窗",
+                Config.suppressAiQuotaToast, "suppressAiQuotaToast"));
         c1.addView(Ui.dividerRow(ctx));
         c1.addView(state.toggle(ctx, "消息时间常驻", "始终显示发送时间，点击可切换当前格式与完整日期时间",
                 Config.messageTimeAlways, "messageTimeAlways"));
@@ -441,7 +567,7 @@ final class SettingsPanel {
     }
 
     // ── 记录页 ──────────────────────────────────────────────────────
-    private static void buildRecords(final Context ctx, LinearLayout box, boolean standalone) {
+    private static void buildRecords(final Context ctx, LinearLayout box, boolean standalone, Tabs state) {
         ConfigSync.execute(new Runnable() {
             @Override public void run() { ArchiveSync.requestPull(ctx.getApplicationContext()); }
         });
@@ -471,7 +597,7 @@ final class SettingsPanel {
 
         box.addView(Ui.section(ctx, "同事档案"));
         LinearLayout c2 = Ui.card(ctx);
-        ArchiveSettings.add(ctx, c2, notifications);
+        state.attachArchive(ArchiveSettings.add(ctx, c2, notifications, state.isArchiveForeground()));
         box.addView(c2);
         if (standalone) {
             box.addView(Ui.footer(ctx, "记录与档案按账号隔离，在飞书内打开模块设置可查看宿主记录。"));
@@ -697,6 +823,31 @@ final class SettingsPanel {
             @Override public void onClick(View v) { showRecallColors(ctx, subtitle, swatch); }
         });
         row.setClickable(true);
+        return row;
+    }
+
+    private static View peekModeRow(final Context ctx, final Tabs state) {
+        final String[] modes = {"原生显示", "原地展开收起", "完全隐藏"};
+        final Ui.NavRow row = Ui.navRow(ctx, "AI 预览与速览", modes[Config.aiPeekMode], Ui.ACCENT, null);
+        final Runnable update = new Runnable() {
+            @Override public void run() {
+                if (!state.closed) Ui.textIfChanged(row.subtitle, modes[Config.aiPeekMode]);
+            }
+        };
+        state.bindings.add(update);
+        final android.content.DialogInterface.OnClickListener choose = new android.content.DialogInterface.OnClickListener() {
+            @Override public void onClick(android.content.DialogInterface dialog, int which) {
+                dialog.dismiss();
+                if (which != Config.aiPeekMode) saveOption(ctx, "aiPeekMode", which, update);
+            }
+        };
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                Ui.showDialog(new AlertDialog.Builder(ctx).setTitle("AI 预览与速览")
+                        .setSingleChoiceItems(modes, Config.aiPeekMode, choose)
+                        .setNegativeButton("取消", null));
+            }
+        });
         return row;
     }
 

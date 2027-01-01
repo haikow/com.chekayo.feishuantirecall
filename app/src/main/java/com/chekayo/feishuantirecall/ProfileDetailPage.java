@@ -9,20 +9,41 @@ import android.content.Intent;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.io.File;
+import java.text.SimpleDateFormat;
+import java.util.Collections;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
 import org.json.JSONObject;
 
 final class ProfileDetailPage {
     private ProfileDetailPage() { }
 
-    /** 同事详情弹窗：展示所有已归档字段 + 复制全部；飞书进程内额外提供「打开飞书资料页」。 */
+    /** 同事详情弹窗：展示所有已归档字段 + 个人变动履历 + 复制全部 + 打开资料卡。 */
     static void showProfileDetail(final Context ctx, final String uid,
                                   JSONObject pr, JSONObject resignedEntry) {
-        showProfileDetail(ctx, uid, pr, resignedEntry, false);
+        showProfileDetail(ctx, uid, pr, resignedEntry, false, null);
     }
 
     static void showProfileDetail(final Context ctx, final String uid,
                                   JSONObject pr, JSONObject resignedEntry,
                                   final boolean watchCurrentScopeOnly) {
+        showProfileDetail(ctx, uid, pr, resignedEntry, watchCurrentScopeOnly, null);
+    }
+
+    static void showProfileDetail(final Context ctx, final String uid,
+                                  JSONObject pr, JSONObject resignedEntry,
+                                  final boolean watchCurrentScopeOnly,
+                                  List<JSONObject> preloadedEvents) {
+        showProfileDetail(ctx, uid, pr, resignedEntry, watchCurrentScopeOnly, preloadedEvents, null);
+    }
+
+    static void showProfileDetail(final Context ctx, final String uid,
+                                  JSONObject pr, JSONObject resignedEntry,
+                                  final boolean watchCurrentScopeOnly,
+                                  List<JSONObject> preloadedEvents,
+                                  String resolvedDepartment) {
         final String detailScope = ArchiveRuntime.key(ctx);
         String name = firstNonEmptyField(pr, resignedEntry, "name");
         if (isEmpty(name)) name = uid != null ? uid : "";
@@ -53,12 +74,15 @@ final class ProfileDetailPage {
 
         String detailCompany = firstNonEmptyField(pr, resignedEntry, "company");
         appendDetailField(sb, "公司", ProfileBulk.isValidCompany(detailCompany) ? detailCompany : "");
-        appendDetailField(sb, "部门", firstNonEmptyField(resignedEntry, pr, "department"));
+        String rawDept = firstNonEmptyField(resignedEntry, pr, "department");
+        appendDetailField(sb, "部门", !isEmpty(resolvedDepartment) ? resolvedDepartment : rawDept);
         appendDetailField(sb, "职务", firstNonEmptyField(pr, resignedEntry, "position"));
         appendDetailField(sb, "工号", firstNonEmptyField(pr, resignedEntry, "employee_id"));
         appendDetailField(sb, "邮箱", firstNonEmptyField(pr, resignedEntry, "email"));
         appendDetailField(sb, "手机", firstNonEmptyField(pr, resignedEntry, "phone"));
         appendDetailField(sb, "上级", firstNonEmptyField(pr, resignedEntry, "leader"));
+        appendDetailField(sb, "城市", firstNonEmptyField(pr, resignedEntry, "city"));
+        appendDetailField(sb, "工位", firstNonEmptyField(pr, resignedEntry, "station"));
         if (pr != null) {
             appendDetailField(sb, "群昵称", pr.optString("nickname", ""));
         }
@@ -75,13 +99,21 @@ final class ProfileDetailPage {
         if (isResigned && ut > 0) sb.append("\n离职时间：").append(fmtDate(ut));
         if (pr == null) sb.append("\n\n（仅保留历史离职名单，无详细通讯录资料）");
 
-        final String detailText = sb.toString();
         final String cardUid = resolveProfileCardUid(uid, pr, resignedEntry);
+        List<JSONObject> events = preloadedEvents != null ? preloadedEvents : loadMemberEventsSafe(ctx, cardUid);
+        if (events != null && !events.isEmpty()) {
+            sb.append("\n\n── 个人变动履历 ──");
+            for (JSONObject ev : events) {
+                sb.append("\n• ").append(formatEventLine(ev));
+            }
+        }
+
+        final String detailText = sb.toString();
 
         TextView tv = new TextView(ctx);
         tv.setText(detailText);
         tv.setTextSize(14);
-        tv.setLineSpacing(0f, 1.25f);
+        tv.setLineSpacing(0f, 1.3f);
         tv.setTextColor(Ui.titleColor(ctx));
         tv.setTextIsSelectable(true);
         int p = Ui.dp(ctx, 16);
@@ -129,6 +161,37 @@ final class ProfileDetailPage {
             });
             MAIN.post(scopeWatch);
         }
+    }
+
+    private static List<JSONObject> loadMemberEventsSafe(Context ctx, String memberId) {
+        if (ctx == null || isEmpty(memberId)) return Collections.emptyList();
+        try {
+            ArchiveScope scope = ArchiveRuntime.current(ctx);
+            if (scope == null) return Collections.emptyList();
+            File root = HistoricalArchiveScanner.resolveFilesDir(ctx);
+            synchronized (Config.PROFILES_LOCK) {
+                return EmploymentEvents.loadEventsForMember(scope.directory(root), memberId);
+            }
+        } catch (Throwable ignored) {
+            return Collections.emptyList();
+        }
+    }
+
+    static String formatEventLine(JSONObject ev) {
+        long at = ev.optLong("at", 0);
+        String time = at > 0 ? new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date(at)) : "?";
+        String type = EmploymentEvents.eventTypeLabel(ev.optString("type", EmploymentEvents.TYPE_RESIGNED));
+        String before = ev.optString("before", "").trim();
+        String after = ev.optString("after", "").trim();
+        StringBuilder line = new StringBuilder(time).append("  ").append(type);
+        if (!before.isEmpty() && !after.isEmpty() && !before.equals(after)) {
+            line.append("  ").append(before).append(" → ").append(after);
+        } else if (!after.isEmpty()) {
+            line.append("  ").append(after);
+        } else if (!before.isEmpty()) {
+            line.append("  ").append(before);
+        }
+        return line.toString();
     }
 
     static String resolveProfileCardUid(String uid, JSONObject pr, JSONObject resignedEntry) {

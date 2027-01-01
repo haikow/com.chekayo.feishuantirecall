@@ -53,6 +53,35 @@ final class ProfileDepartmentPaths {
         return record == null ? "" : record.optString(field, "").trim();
     }
 
+    /**
+     * 若某记录当前只有 1 级末级部门名（如离职或旧档迁入），且该名称在对应企业的 organization_tree 中
+     * 唯一命中某个部门节点，则自动反补为完整多级路径；遇同名歧义部门保持原 1 级不猜测。
+     */
+    String resolveDisplayDepartment(String rawDepartment, String tenant) {
+        String raw = ProfileBulk.clean(rawDepartment);
+        if (raw.isEmpty() || raw.indexOf('/') >= 0) return raw;
+        if ("1".equals(tenant)) tenant = "";
+        Directory directory = directories.get(tenant);
+        if (directory == null) {
+            JSONObject nodes = departmentsByTenant == null ? null : departmentsByTenant.get(tenant);
+            if (nodes == null && tenant.isEmpty() && departmentsByTenant != null && departmentsByTenant.size() == 1) {
+                nodes = departmentsByTenant.values().iterator().next();
+            }
+            directory = new Directory(nodes);
+            directories.put(tenant, directory);
+        }
+        StringBuilder out = new StringBuilder();
+        for (String part : raw.split("[;；]")) {
+            String leaf = part.trim();
+            if (leaf.isEmpty()) continue;
+            String enriched = directory.uniqueFullPathForLeaf(leaf);
+            String chosen = (enriched != null && !enriched.isEmpty()) ? enriched : leaf;
+            if (out.length() > 0) out.append(" ; ");
+            out.append(chosen);
+        }
+        return out.length() > 0 ? out.toString() : raw;
+    }
+
     private List<Segment> forRecord(JSONObject record, String tenant, String company) {
         if ("1".equals(tenant)) tenant = "";
         if (!ProfileBulk.isValidCompany(company)) company = "";
@@ -136,6 +165,20 @@ final class ProfileDepartmentPaths {
             Collections.reverse(path);
             resolved.put(id, path);
             return path;
+        }
+
+        String uniqueFullPathForLeaf(String leafName) {
+            if (nodes == null || leafName == null || leafName.isEmpty() || leafName.indexOf('/') >= 0) return "";
+            String uniqueId = nameIds.get(leafName);
+            if (uniqueId == null || uniqueId.isEmpty()) return "";
+            List<Segment> segs = pathForId(uniqueId);
+            if (segs.size() <= 1) return "";
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < segs.size(); i++) {
+                if (i > 0) sb.append('/');
+                sb.append(segs.get(i).label);
+            }
+            return sb.toString();
         }
 
         private List<Segment> pathForText(String raw) {

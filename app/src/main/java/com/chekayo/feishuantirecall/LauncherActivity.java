@@ -18,21 +18,38 @@ public class LauncherActivity extends Activity {
 
     private android.content.BroadcastReceiver configReceiver;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
-    private boolean resumed;
+    private volatile boolean resumed;
+    private volatile int lifecycleEpoch;
     private boolean skipNextResumeRefresh;
+    private final java.util.concurrent.atomic.AtomicBoolean pullInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private final Runnable refresh = new Runnable() {
-        @Override public void run() { if (resumed) refreshPage(); }
+        @Override public void run() {
+            if (!isLifecycleActive()) return;
+            refreshPage();
+        }
     };
 
     private int archivePullAttempt;
+    private int archivePullEpoch;
     private final Runnable pullArchives = new Runnable() {
         @Override public void run() {
-            if (!resumed) return;
+            if (!isLifecycleActive() || archivePullEpoch != lifecycleEpoch) return;
+            final int epoch = lifecycleEpoch;
             final android.content.Context app = getApplicationContext();
-            ConfigSync.execute(new Runnable() {
-                @Override public void run() { ArchiveSync.requestPull(app); }
-            });
+            if (pullInFlight.compareAndSet(false, true)) {
+                ConfigSync.execute(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            if (!resumed || epoch != lifecycleEpoch) return;
+                            ArchiveSync.requestPull(app);
+                        } finally {
+                            pullInFlight.set(false);
+                        }
+                    }
+                });
+            }
             archivePullAttempt++;
             if (archivePullAttempt < 3) ui.postDelayed(this, archivePullAttempt == 1 ? 2000 : 5000);
         }
@@ -50,7 +67,8 @@ public class LauncherActivity extends Activity {
         Config.setContext(this);
         configReceiver = new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context c, Intent i) {
-                if (!Config.ACTION_SYNC.equals(i.getAction())) return;
+                if (i == null || !Config.ACTION_SYNC.equals(i.getAction())) return;
+                if (!isLifecycleActive()) return;
                 ui.removeCallbacks(refresh);
                 ui.postDelayed(refresh, 250);
             }
@@ -116,33 +134,48 @@ public class LauncherActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        lifecycleEpoch++;
+        cancelScheduledWork();
         if (skipNextResumeRefresh) {
             skipNextResumeRefresh = false;
+            tabs.setForeground(true);
         } else {
-            refreshPage();
+            tabs.resumeAndReload(this);
         }
         // 前台已具备接收条件；启动阶段被系统拦截的推送在这里重新拉取。
         archivePullAttempt = 0;
-        ui.removeCallbacks(pullArchives);
+        archivePullEpoch = lifecycleEpoch;
         ui.post(pullArchives);
     }
 
     @Override protected void onPause() {
         resumed = false;
-        ui.removeCallbacks(refresh);
-        ui.removeCallbacks(pullArchives);
+        lifecycleEpoch++;
+        cancelScheduledWork();
+        tabs.setForeground(false);
         super.onPause();
     }
 
+    private boolean isLifecycleActive() {
+        return resumed && !isFinishing() && !isDestroyed();
+    }
+
+    private void cancelScheduledWork() {
+        ui.removeCallbacks(refresh);
+        ui.removeCallbacks(pullArchives);
+    }
+
     private void refreshPage() {
+        if (!isLifecycleActive()) return;
         tabs.reload(this);
     }
 
     @Override
     protected void onDestroy() {
+        resumed = false;
+        lifecycleEpoch++;
+        cancelScheduledWork();
         tabs.close();
-        ui.removeCallbacks(refresh);
-        ui.removeCallbacks(pullArchives);
         if (configReceiver != null) {
             try { unregisterReceiver(configReceiver); } catch (Throwable ignored) { }
             configReceiver = null;

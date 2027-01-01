@@ -87,11 +87,11 @@ public class ConfigProvider extends ContentProvider {
                 ArchiveOptions options = ArchiveOptions.read(ctx.getFilesDir());
                 Bundle b = new Bundle(); b.putBoolean("ok", accepted);
                 if (accepted && scope != null) b.putLongArray("acknowledged", EmploymentEvents.acknowledged(scope.directory(ctx.getFilesDir())));
-                b.putBoolean("enabled", options.enabled); b.putInt("minutes", options.minutes); return b;
+                b.putInt("minutes", options.minutes); return b;
             }
             if ("archiveOptionsSet".equals(method)) {
                 if (extras == null) throw new IllegalArgumentException();
-                ArchiveOptions.save(ctx.getFilesDir(), new ArchiveOptions(extras.getBoolean("enabled", false), extras.getInt("minutes", 60)));
+                ArchiveOptions.save(ctx.getFilesDir(), new ArchiveOptions(extras.getInt("minutes", ArchiveOptions.DEFAULT_MINUTES)));
                 Bundle b = new Bundle(); b.putBoolean("ok", true); return b;
             }
             if ("archiveLegacyCandidates".equals(method)) {

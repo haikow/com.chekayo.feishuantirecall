@@ -23,9 +23,13 @@ final class ResignedArchive {
                 entry.put("first_seen", observed);
             }
             entry.put("id", id);
-            for (String key : new String[] {"name", "en_us_name", "tenant_id", "department", "position", "employee_id", "leader", "leader_id"}) {
+            for (String key : new String[] {"name", "en_us_name", "tenant_id", "position", "employee_id", "leader", "leader_id", "email", "phone", "city", "station"}) {
                 String value = profile.optString(key, "");
                 if (!value.isEmpty()) entry.put(key, value);
+            }
+            String dept = profile.optString("department", "");
+            if (!dept.isEmpty()) {
+                entry.put("department", ProfileBulk.preferDeeperDepartment(entry.optString("department", ""), dept));
             }
             long resignedAt = profile.optBoolean("is_resigned", false)
                     ? profile.optLong("resigned_at", profile.optLong("update_time", 0)) : profile.optLong("legacy_resigned_at", 0);

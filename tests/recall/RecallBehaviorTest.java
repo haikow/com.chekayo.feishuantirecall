@@ -293,7 +293,11 @@ public final class RecallBehaviorTest {
             check(!Config.applyImportedSnapshot("{\"schema\":1}"), "metadata is not a settings change");
             check(!Config.applyImportedSnapshot("{\"diaglog\":\"false\"}"), "reject wrong option type");
             check(before.equals(Config.snapshot()), "invalid import does not mutate settings");
-            check(!ArchiveOptions.read(root).enabled, "periodic archive is opt-in");
+            ArchiveOptions defaultOpt = ArchiveOptions.read(root);
+            check(defaultOpt.isAutoEnabled() && defaultOpt.minutes == ArchiveOptions.DEFAULT_MINUTES,
+                    "archive auto-sync defaults to 360 minutes");
+            check(!new ArchiveOptions(ArchiveOptions.MANUAL_ONLY).isAutoEnabled(),
+                    "minutes=0 selects manual-only mode");
             Config.setFilesDir(Config.cfgFile);
             check(!Config.applyImportedSnapshot("{\"diaglog\":false}") && before.equals(Config.snapshot()),
                     "failed write must not change active settings");
@@ -357,7 +361,45 @@ public final class RecallBehaviorTest {
                 "diagnostics keep years in new timestamps and still read legacy lines");
     }
 
+    private static void testPeekMode() throws Exception {
+        org.json.JSONObject original = SettingsCodec.values(1);
+        try {
+            check(original.optInt("aiPeekMode", -1) == 1, "ai peek defaults to inline expand/collapse");
+            check(!original.optBoolean("suppressAiQuotaToast", true), "quota toast suppression defaults off");
+            check(!original.has("blockrelatedknowledge"), "legacy blockrelatedknowledge removed");
+            for (int mode : new int[] { 0, 2, 1 }) {
+                org.json.JSONObject patch = new org.json.JSONObject()
+                        .put("aiPeekMode", mode)
+                        .put("suppressAiQuotaToast", mode == 2);
+                SettingsCodec.applyFields(SettingsCodec.merge(patch, 1));
+                org.json.JSONObject saved = SettingsCodec.values(2);
+                check(saved.getInt("aiPeekMode") == mode, "ai peek mode round trip " + mode);
+                check(saved.getBoolean("suppressAiQuotaToast") == (mode == 2), "quota toast round trip " + mode);
+                SettingsCodec.validateBackup(saved, 2);
+            }
+            org.json.JSONObject noPreference = SettingsCodec.values(3);
+            noPreference.remove("aiPeekMode");
+            noPreference.remove("suppressAiQuotaToast");
+            SettingsCodec.validateBackup(noPreference, 3);
+            SettingsCodec.applyFields(noPreference);
+            check(SettingsCodec.values(4).getInt("aiPeekMode") == 1, "optional peek preference defaults to folded");
+            check(!SettingsCodec.values(4).getBoolean("suppressAiQuotaToast"), "optional quota toggle defaults off");
+            noPreference.remove("antirecall");
+            try {
+                SettingsCodec.validateBackup(noPreference, 4);
+                throw new AssertionError("missing required settings accepted");
+            } catch (IllegalArgumentException expected) {
+                check(expected.getMessage().contains("antirecall"), "required backup fields stay mandatory");
+            }
+            SettingsCodec.applyFields(new org.json.JSONObject().put("aiPeekMode", 30));
+            check(SettingsCodec.values(3).getInt("aiPeekMode") == 1, "invalid mode folds safely");
+        } finally {
+            SettingsCodec.applyFields(original);
+        }
+    }
+
     public static void main(String[] args) throws Throwable {
+        testPeekMode();
         testArchiveDateAcrossYears();
         File markerDirectory = Files.createTempDirectory("feishukit-recall-mark-test-").toFile();
         try {
