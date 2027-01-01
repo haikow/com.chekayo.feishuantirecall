@@ -43,7 +43,8 @@ public class Config {
     public static volatile String pubdownloadSubdir = "Lark";  // 公共下载子目录名 (空=直接 Download/; 默认 Download/Lark)
     public static volatile boolean updatebanner = true;  // 主页顶部更新横幅(有新版时提示)
     public static volatile int dismissedUpc = 0;         // 已忽略的更新 versionCode(× 关闭后记住, 不再唠叨)
-    public static volatile boolean blockaipeek = true;   // 屏蔽 AI 总结「消息速览」浮层（整条）
+    static final int PEEK_NATIVE = 0, PEEK_FOLDED = 1, PEEK_HIDDEN = 2;
+    static volatile int aiPeekMode = PEEK_FOLDED;
     public static volatile boolean blockrelatedknowledge = true;  // 屏蔽消息中的「相关知识」AI推荐卡片
     public static volatile boolean messageTimeAlways = false;
     public static volatile boolean messageTimeFormatting = false;
@@ -432,6 +433,7 @@ public class Config {
         Context c = appContext;
         if (c == null || MODULE_PKG.equals(c.getPackageName())) return;
         try { RecallBubbleUi.schedule(); } catch (Throwable ignored) {}
+        try { AiPeekBlock.onConfigChanged(); } catch (Throwable ignored) {}
         try { RelatedKnowledgeBlock.onConfigChanged(); } catch (Throwable ignored) {}
         try { MessageTimeDisplay.onConfigChanged(); } catch (Throwable ignored) {}
         try {

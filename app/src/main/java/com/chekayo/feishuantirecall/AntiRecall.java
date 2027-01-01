@@ -237,7 +237,7 @@ public class AntiRecall {
         // ---- 0.5) 去除聊天水印: hook View.setForeground, 丢弃水印包的前景 drawable ----
         try { installWatermarkHook(); } catch (Throwable t) { HookBridge.log("[fucklark] watermark init failed: " + t); }
 
-        // ---- 0.55) 屏蔽输入框上方「消息速览」AI 总结小提示 ----
+        // ---- 0.55) 输入框上方「消息速览」的显示方式 ----
         try { AiPeekBlock.install(); } catch (Throwable t) { HookBridge.log("[fucklark] ai peek init failed: " + t); }
 
         try { MessageTimeDisplay.install(classLoader); } catch (Throwable t) { HookBridge.log("[fucklark] message time init failed: " + t); }

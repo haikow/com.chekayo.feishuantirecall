@@ -429,9 +429,7 @@ final class SettingsPanel {
                 "从系统通知留底后台被撤回的消息，可在「记录」查看（需开消息预览）",
                 Config.notifarchive, "notifarchive"));
         c1.addView(Ui.dividerRow(ctx));
-        c1.addView(state.toggle(ctx, "屏蔽消息速览",
-                "隐藏会话顶部的 AI 摘要",
-                Config.blockaipeek, "blockaipeek"));
+        c1.addView(peekModeRow(ctx, state));
         c1.addView(Ui.dividerRow(ctx));
         c1.addView(state.toggle(ctx, "屏蔽相关知识",
                 "隐藏飞书 AI 在消息下方推荐的「相关知识」卡片",
@@ -825,6 +823,31 @@ final class SettingsPanel {
             @Override public void onClick(View v) { showRecallColors(ctx, subtitle, swatch); }
         });
         row.setClickable(true);
+        return row;
+    }
+
+    private static View peekModeRow(final Context ctx, final Tabs state) {
+        final String[] modes = {"原生显示", "默认折叠", "完全隐藏"};
+        final Ui.NavRow row = Ui.navRow(ctx, "消息速览", modes[Config.aiPeekMode], Ui.ACCENT, null);
+        final Runnable update = new Runnable() {
+            @Override public void run() {
+                if (!state.closed) Ui.textIfChanged(row.subtitle, modes[Config.aiPeekMode]);
+            }
+        };
+        state.bindings.add(update);
+        final android.content.DialogInterface.OnClickListener choose = new android.content.DialogInterface.OnClickListener() {
+            @Override public void onClick(android.content.DialogInterface dialog, int which) {
+                dialog.dismiss();
+                if (which != Config.aiPeekMode) saveOption(ctx, "aiPeekMode", which, update);
+            }
+        };
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                Ui.showDialog(new AlertDialog.Builder(ctx).setTitle("消息速览")
+                        .setSingleChoiceItems(modes, Config.aiPeekMode, choose)
+                        .setNegativeButton("取消", null));
+            }
+        });
         return row;
     }
 

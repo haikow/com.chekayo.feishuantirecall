@@ -1,246 +1,264 @@
 package com.chekayo.feishuantirecall;
 
+import android.content.Context;
+import android.os.Looper;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import java.util.Collections;
-import java.util.Map;
 import java.util.WeakHashMap;
 
-/**
- * 屏蔽会话内 AI 总结「消息速览」浮层（整条，含边框）。
- *
- * 【功能说明】
- * 触发场景：会话消息较多时，飞书在输入框上方调用 AI 总结，弹出带「消息速览: …」的小提示。
- * 本功能在浮层出现前/出现时整块隐藏，不只清字，避免留下空框。
- *
- * 明确不处理（防误伤）：
- *   - 聊天列表右下角「N 条新消息」跳转钮（resource-id new_messages_*）
- *   - 设置项「屏蔽消息速览」「显示 AI 速览」
- *
- * 【实现】锚点：文案以「消息速览」开头（不靠类名，ShineTextView 在搜索 AI 卡片里也用）。
- * 统一接入 ViewHookHub（零独立全局 Hook）：
- *   1) AddViewListener       —— 仅拦已确认含「消息速览」文案的节点
- *   2) SetVisibilityListener —— 对已被 hideTipShell 标记的节点强制 GONE；关开关时恢复尺寸
- *   3) SetTextListener       —— 文案命中「消息速览」后清字 + 向上收壳（主路径）
- *
- * 开关：Config.blockaipeek（默认开），设置面板「屏蔽消息速览」。
- */
-public final class AiPeekBlock {
-    private AiPeekBlock() {}
+/** 消息速览只在聊天输入区内处理。保留宿主卡片、正文和点击事件。 */
+public final class AiPeekBlock implements View.OnAttachStateChangeListener, Runnable {
+    private static final int TAG = 0x70e0b10c;
+    private static final String[] TITLES = {"消息速览", "消息预览"};
+    private static final WeakHashMap<TextView, Boolean> ACTIVE = new WeakHashMap<>();
+    private static volatile boolean installed;
 
-    /** setTag 键：已屏蔽过的节点，避免 setVisibility 反复重拦刷日志。 */
-    static final int TAG_BLOCKED = 0x70e0b10c;
-    private static final String[] PEEK_TITLES = {"消息速览", "消息预览"};
+    private final TextView text;
+    private ViewGroup body;
+    private ViewGroup card;
+    private FrameLayout container;
+    private LinearLayout bar;
+    private TextView toggle;
+    private int requestedVisibility;
+    private int originalMargin;
+    private int mode = -1;
+    private boolean expanded;
+    private boolean applying;
+    private boolean queued;
 
-    static final java.util.Set<TextView> BUSY = Collections.synchronizedSet(
-            Collections.newSetFromMap(new WeakHashMap<TextView, Boolean>()));
-    private static final Map<View, int[]> SAVED_LP =
-            Collections.synchronizedMap(new WeakHashMap<View, int[]>());
-    private static final View.OnAttachStateChangeListener DETACH_RESTORE =
-            new View.OnAttachStateChangeListener() {
-                @Override public void onViewAttachedToWindow(View v) {}
-                @Override public void onViewDetachedFromWindow(View v) {
-                    restoreView(v);
-                    try { v.removeOnAttachStateChangeListener(this); } catch (Throwable ignored) {}
-                }
-            };
-
-    private static volatile boolean installed = false;
-    static volatile long lastHitLogAt = 0;
-    static volatile int hitCount = 0;
-
-    static void hit(String via, String detail) {
-        try {
-            hitCount++;
-            long now = System.currentTimeMillis();
-            if (now - lastHitLogAt < 800) return;
-            lastHitLogAt = now;
-            HookBridge.log("[fucklark] 消息速览命中#" + hitCount + " via=" + via
-                    + " " + detail + " (进程 " + AntiRecall.currentProcessName() + ")");
-        } catch (Throwable ignored) {}
+    private AiPeekBlock(TextView text) {
+        this.text = text;
+        text.setTag(TAG, this);
+        text.addOnAttachStateChangeListener(this);
     }
 
     public static synchronized void install() {
         if (installed) return;
         installed = true;
-
-        // ① addView：速览浮层挂树前拦掉
-        ViewHookHub.addAddViewListener(new ViewHookHub.AddViewListener() {
-            @Override public boolean beforeAddView(ViewGroup parent, View child) {
-                if (!Config.blockaipeek) return false;
-                if (isPeekNode(child)) {
-                    BlockLog.record("消息速览", child, "挂载拦截");
-                    markBlocked(child);
-                    hit("addView", "拦下浮层 class=" + child.getClass().getName());
-                    return true;
-                }
-                return false;
-            }
-            @Override public void afterAddView(ViewGroup parent, View child) {}
-        });
-
-        // ② setVisibility：仅速览节点/小壳 → GONE（大容器即使含速览也不动）
-        ViewHookHub.addSetVisibilityListener(new ViewHookHub.SetVisibilityListener() {
-            @Override public int beforeSetVisibility(View v, int visibility) {
-                if (!Config.blockaipeek) {
-                    if (isBlocked(v)) restoreView(v);
-                    return visibility;
-                }
-                if (visibility != View.VISIBLE) return visibility;
-                if (!isBlocked(v)) return visibility;
-                hit("setVisibility", "强制GONE class=" + v.getClass().getName());
-                return View.GONE;
-            }
-        });
-
-        // ③ setText：命中则清字 + 收壳（解决空框）
         ViewHookHub.addSetTextListener(new ViewHookHub.SetTextListener() {
-            @Override public void afterSetText(TextView tv, CharSequence src) {
-                if (!Config.blockaipeek || src == null) return;
-                String s = src.toString();
-                if (!isPeekText(s)) return;
-                if (BUSY.contains(tv)) return;
-                BUSY.add(tv);
-                try {
-                    String brief = s.trim();
-                    if (brief.length() > 24) brief = brief.substring(0, 24);
-                    hit("setText", "文案=" + brief + " class=" + tv.getClass().getName());
-                    BlockLog.record("消息速览", tv, "文案拦截", s);
-                    hideTipShell(tv);
-                } finally {
-                    BUSY.remove(tv);
+            @Override public void afterSetText(TextView view, CharSequence value) {
+                if (Looper.myLooper() != Looper.getMainLooper()) return;
+                AiPeekBlock binding = binding(view);
+                if (binding == null) {
+                    if (!isPeekText(value)) return;
+                    binding = new AiPeekBlock(view);
                 }
+                if (view.isAttachedToWindow()) binding.schedule();
             }
         });
-
-        HookBridge.log("[fucklark] 消息速览屏蔽: 已注册到 ViewHookHub (进程 "
-                + AntiRecall.currentProcessName() + ")");
+        ViewHookHub.addSetVisibilityListener(new ViewHookHub.SetVisibilityListener() {
+            @Override public int beforeSetVisibility(View view, int visibility) {
+                return beforeVisibility(view, visibility);
+            }
+        });
     }
 
-    /** 文案锚点：兼容客户端使用的「消息速览 / 消息预览」标题，不碰设置项和新消息按钮。 */
-    static boolean isPeekText(String s) {
-        if (s == null || s.length() == 0) return false;
-        String text = s.trim();
-        for (String title : PEEK_TITLES) {
-            if (!text.startsWith(title)) continue;
-            if (text.length() == title.length()) return true;
-            char boundary = text.charAt(title.length());
-            if (boundary == ':' || boundary == '：' || Character.isWhitespace(boundary)) return true;
+    private static AiPeekBlock binding(View view) {
+        Object tag = view.getTag(TAG);
+        return tag instanceof AiPeekBlock ? (AiPeekBlock) tag : null;
+    }
+
+    static boolean isPeekText(CharSequence value) {
+        if (value == null || value.length() < 4) return false;
+        int start = 0;
+        while (start < value.length() && Character.isWhitespace(value.charAt(start))) start++;
+        if (start == value.length() || value.charAt(start) != '消') return false;
+        for (String title : TITLES) {
+            int end = start + title.length();
+            if (end > value.length() || !android.text.TextUtils.regionMatches(value, start, title, 0, title.length()))
+                continue;
+            if (end == value.length()) return true;
+            char next = value.charAt(end);
+            return next == ':' || next == '：' || Character.isWhitespace(next);
         }
         return false;
     }
 
-    /** 是否速览节点本身（文案命中），不含「大树里夹带」。 */
-    static boolean isPeekNode(View v) {
-        if (v == null) return false;
-        try {
-            if (v instanceof TextView) {
-                CharSequence cs = ((TextView) v).getText();
-                if (cs != null && isPeekText(cs.toString())) return true;
+    static void onConfigChanged() {
+        if (!installed) return;
+        DataViews.MAIN.post(new Runnable() {
+            @Override public void run() {
+                for (TextView view : ACTIVE.keySet()) {
+                    AiPeekBlock binding = binding(view);
+                    if (binding != null && binding.mode != Config.aiPeekMode) binding.schedule();
+                }
             }
-            return false;
-        } catch (Throwable t) {
-            return false;
+        });
+    }
+
+    private void schedule() {
+        if (queued) return;
+        queued = true;
+        DataViews.MAIN.post(this);
+    }
+
+    @Override public void onViewAttachedToWindow(View view) { schedule(); }
+
+    @Override public void onViewDetachedFromWindow(View view) {
+        // 等父容器完成 detach，避免在遍历子节点时移除标题栏。
+        schedule();
+    }
+
+    @Override public void run() {
+        queued = false;
+        if (binding(text) != this) return;
+        try {
+            if (!text.isAttachedToWindow()) releaseCard();
+            else bind(text);
+        } catch (RuntimeException failure) {
+            releaseCard();
         }
     }
 
-    /**
-     * 整壳隐藏：清空文案（防反复命中）+ GONE 命中节点 + 向上收掉小提示条壳。
-     * 只收壳，不动聊天列表/输入区等大容器。
-     */
-    static void hideTipShell(TextView tv) {
-        // 清字：后续 setVisibility 不再靠文案重拦，也避免空字残留
-        try {
-            BUSY.add(tv);
-            try { tv.setText(""); } finally { BUSY.remove(tv); }
-        } catch (Throwable ignored) {}
-        hideView(tv);
-        View cur = tv;
-        int shells = 0;
-        for (int i = 0; i < 3; i++) {
-            Object p = cur.getParent();
-            if (!(p instanceof View)) break;
-            View parent = (View) p;
-            if (!looksLikeTipShell(parent)) break;
-            hideView(parent);
-            shells++;
-            cur = parent;
+    static void bind(TextView text) {
+        AiPeekBlock current = binding(text);
+        ViewGroup body = text.getParent() instanceof ViewGroup ? (ViewGroup) text.getParent() : null;
+        ViewGroup card = body != null && body.getParent() instanceof ViewGroup
+                ? (ViewGroup) body.getParent() : null;
+        FrameLayout frame = card != null && card.getParent() instanceof FrameLayout
+                ? (FrameLayout) card.getParent() : null;
+        if (current != null && current.card != null && (current.card != card || current.container != frame))
+            current.releaseCard();
+        if (!isPeekText(text.getText()) || frame == null || !body.isClickable()
+                || !(card.getLayoutParams() instanceof FrameLayout.LayoutParams)
+                || !"ai_smart_reply_container".equals(RelatedKnowledgeBlock.resourceName(frame))
+                || !(frame.getParent() instanceof View)
+                || !"input_shrink".equals(RelatedKnowledgeBlock.resourceName((View) frame.getParent()))) {
+            if (current != null) current.dispose();
+            return;
         }
-        hit("hideShell", "清字+收壳 " + (shells + 1) + " 层 top=" + cur.getClass().getName());
+        if (current == null) current = new AiPeekBlock(text);
+        if (current.card == null) {
+            AiPeekBlock previous = binding(card);
+            if (previous != null) previous.dispose();
+            current.container = frame;
+            current.card = card;
+            current.requestedVisibility = card.getVisibility();
+            current.originalMargin = ((FrameLayout.LayoutParams) card.getLayoutParams()).topMargin;
+            card.setTag(TAG, current);
+            ACTIVE.put(text, true);
+        }
+        current.body = body;
+        if (current.mode != Config.aiPeekMode) {
+            current.mode = Config.aiPeekMode;
+            current.expanded = false;
+            if (installed && current.mode == Config.PEEK_HIDDEN)
+                BlockLog.record("消息速览", card, "完全隐藏", "");
+        }
+        current.render();
     }
 
-    static void hideView(View v) {
-        markBlocked(v);
-        try { v.setVisibility(View.GONE); } catch (Throwable ignored) {}
+    // 分开记录宿主的关闭请求和模块的折叠动作，恢复模式时不能重新打开已关闭的卡片。
+    static int beforeVisibility(View view, int visibility) {
+        if (!(view instanceof ViewGroup)) return visibility;
+        AiPeekBlock current = binding(view);
+        if (current == null || current.applying || current.card != view) return visibility;
+        current.requestedVisibility = visibility;
+        if (visibility != View.VISIBLE) current.expanded = false;
+        if (current.bar != null) current.bar.setVisibility(current.showHeader() ? View.VISIBLE : View.GONE);
+        current.schedule();
+        return current.cardVisibility();
+    }
+
+    private boolean showHeader() {
+        return mode == Config.PEEK_FOLDED && requestedVisibility == View.VISIBLE;
+    }
+
+    private int cardVisibility() {
+        if (requestedVisibility != View.VISIBLE) return requestedVisibility;
+        return mode == Config.PEEK_HIDDEN || (mode == Config.PEEK_FOLDED && !expanded)
+                ? View.GONE : View.VISIBLE;
+    }
+
+    private void render() {
+        boolean show = showHeader();
+        if (show && bar == null) createHeader();
+        if (bar != null) {
+            bar.setVisibility(show ? View.VISIBLE : View.GONE);
+            Ui.textIfChanged(toggle, expanded ? "消息速览  ▴" : "消息速览  ▾");
+            toggle.setContentDescription(expanded ? "收起消息速览" : "展开消息速览");
+        }
+        int offset = show && expanded ? bar.getLayoutParams().height : 0;
+        setMargin(originalMargin + offset);
+        applying = true;
         try {
-            ViewGroup.LayoutParams lp = v.getLayoutParams();
-            if (lp != null && (lp.width != 0 || lp.height != 0)) {
-                if (!SAVED_LP.containsKey(v)) {
-                    SAVED_LP.put(v, new int[]{ lp.width, lp.height });
-                    v.addOnAttachStateChangeListener(DETACH_RESTORE);
-                }
-                lp.height = 0;
-                lp.width = 0;
-                v.setLayoutParams(lp);
+            int visibility = cardVisibility();
+            if (card.getVisibility() != visibility) card.setVisibility(visibility);
+        } finally {
+            applying = false;
+        }
+    }
+
+    private void setMargin(int margin) {
+        if (!(card.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
+        if (lp.topMargin == margin) return;
+        lp.topMargin = margin;
+        card.setLayoutParams(lp);
+    }
+
+    private void createHeader() {
+        Context context = container.getContext();
+        bar = new LinearLayout(context);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        toggle = button(context, Ui.titleColor(context));
+        toggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (!showHeader() || card == null) return;
+                expanded = !expanded;
+                render();
             }
-        } catch (Throwable ignored) {}
+        });
+        bar.addView(toggle, new LinearLayout.LayoutParams(0, -1, 1f));
+        TextView detail = button(context, Ui.accent(context));
+        detail.setText("查看详情");
+        detail.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (!showHeader() || body == null || !body.isEnabled() || !v.isShown()) return;
+                if (text.getParent() == body && body.getParent() == card && card.getParent() == container
+                        && isPeekText(text.getText())) body.performClick();
+            }
+        });
+        bar.addView(detail, new LinearLayout.LayoutParams(-2, -1));
+        container.addView(bar, new FrameLayout.LayoutParams(-1, Ui.dp(context, 40), Gravity.TOP));
     }
 
-    static void restoreView(View v) {
-        if (v == null) return;
-        try { v.setTag(TAG_BLOCKED, null); } catch (Throwable ignored) {}
-        int[] orig = SAVED_LP.remove(v);
-        if (orig != null) {
-            try {
-                ViewGroup.LayoutParams lp = v.getLayoutParams();
-                if (lp != null && lp.width == 0 && lp.height == 0) {
-                    lp.width = orig[0];
-                    lp.height = orig[1];
-                    v.setLayoutParams(lp);
-                }
-            } catch (Throwable ignored) {}
-        }
+    private static TextView button(Context context, int color) {
+        TextView view = new TextView(context);
+        view.setTextColor(color);
+        view.setTextSize(14);
+        view.setSingleLine(true);
+        view.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        int pad = Ui.dp(context, 14);
+        view.setPadding(pad, 0, pad, 0);
+        android.util.TypedValue background = new android.util.TypedValue();
+        if (context.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, background, true))
+            view.setBackgroundResource(background.resourceId);
+        return view;
     }
 
-    static void markBlocked(View v) {
-        try { v.setTag(TAG_BLOCKED, Boolean.TRUE); } catch (Throwable ignored) {}
+    private void releaseCard() {
+        if (card == null) return;
+        ACTIVE.remove(text);
+        card.setTag(TAG, null);
+        if (bar != null) container.removeView(bar);
+        setMargin(originalMargin);
+        card.setVisibility(requestedVisibility);
+        bar = null;
+        toggle = null;
+        body = card = null;
+        container = null;
+        mode = -1;
     }
 
-    static boolean isBlocked(View v) {
-        try { return Boolean.TRUE.equals(v.getTag(TAG_BLOCKED)); } catch (Throwable t) { return false; }
-    }
-
-    /**
-     * 小提示条启发式：wrap/小高度 + 子少。
-     * 聊天列表、输入区、全屏根、new_messages_* 一律 false。
-     */
-    static boolean looksLikeTipShell(View v) {
-        try {
-            try {
-                int id = v.getId();
-                if (id != -1) {
-                    String name = v.getResources().getResourceEntryName(id);
-                    if (name != null && name.startsWith("new_messages")) return false;
-                }
-            } catch (Throwable ignored) {}
-
-            ViewGroup.LayoutParams lp = v.getLayoutParams();
-            if (lp == null) return false;   // 未附到父容器的 view 无法判断尺寸，保守跳过
-            int h = lp.height;
-            int w = lp.width;
-            if (h == ViewGroup.LayoutParams.MATCH_PARENT) return false;
-            if (w == ViewGroup.LayoutParams.MATCH_PARENT
-                    && h == ViewGroup.LayoutParams.MATCH_PARENT) return false;
-
-            float density = v.getResources().getDisplayMetrics().density;
-            boolean smallH = (h == ViewGroup.LayoutParams.WRAP_CONTENT)
-                    || (h > 0 && h <= 120 * density);
-            int kids = (v instanceof ViewGroup) ? ((ViewGroup) v).getChildCount() : 1;
-            return smallH && kids <= 10;
-        } catch (Throwable t) {
-            return false;
-        }
+    private void dispose() {
+        releaseCard();
+        text.removeOnAttachStateChangeListener(this);
+        text.setTag(TAG, null);
     }
 }
