@@ -25,7 +25,7 @@ final class SettingsCodec {
             o.put("recallBorderColor", recallBorderColor);
             o.put("recallHintText", recallHintText);
             o.put("aiPeekMode", aiPeekMode);
-            o.put("blockrelatedknowledge", blockrelatedknowledge);
+            o.put("suppressAiQuotaToast", suppressAiQuotaToast);
             o.put("messageTimeAlways", messageTimeAlways);
             o.put("messageTimeFormatting", messageTimeFormatting);
             o.put("messageTimePattern", messageTimePattern);
@@ -58,8 +58,9 @@ final class SettingsCodec {
 
     static void validateBackup(JSONObject settings, long updatedAt) throws Exception {
         JSONObject merged = merge(settings, updatedAt);
-        // 速览显示偏好可省略。填写时仍由 merge 校验类型，缺省值由 applyFields 统一处理。
+        // 速览显示偏好与额度提示开关可省略。填写时仍由 merge 校验类型，缺省值由 applyFields 统一处理。
         merged.remove("aiPeekMode");
+        merged.remove("suppressAiQuotaToast");
         Iterator<String> keys = merged.keys();
         while (keys.hasNext()) {
             String key = keys.next();
@@ -92,7 +93,7 @@ final class SettingsCodec {
         recallHintText = sanitizeRecallHint(o.optString("recallHintText", "撤回了一条消息"));
         int peek = o.optInt("aiPeekMode", PEEK_FOLDED);
         aiPeekMode = peek == PEEK_NATIVE || peek == PEEK_HIDDEN ? peek : PEEK_FOLDED;
-        blockrelatedknowledge = o.optBoolean("blockrelatedknowledge", true);
+        suppressAiQuotaToast = o.optBoolean("suppressAiQuotaToast", false);
         messageTimeAlways = o.optBoolean("messageTimeAlways", false);
         messageTimeFormatting = o.optBoolean("messageTimeFormatting", false);
         messageTimePattern = sanitizeTimePattern(o.optString("messageTimePattern", MessageTimeFormat.DEFAULT));

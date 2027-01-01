@@ -431,9 +431,9 @@ final class SettingsPanel {
         c1.addView(Ui.dividerRow(ctx));
         c1.addView(peekModeRow(ctx, state));
         c1.addView(Ui.dividerRow(ctx));
-        c1.addView(state.toggle(ctx, "屏蔽相关知识",
-                "隐藏飞书 AI 在消息下方推荐的「相关知识」卡片",
-                Config.blockrelatedknowledge, "blockrelatedknowledge"));
+        c1.addView(state.toggle(ctx, "屏蔽 AI 额度用完提示",
+                "隐藏聊天侧 AI 额度用完后的升级提示弹窗",
+                Config.suppressAiQuotaToast, "suppressAiQuotaToast"));
         c1.addView(Ui.dividerRow(ctx));
         c1.addView(state.toggle(ctx, "消息时间常驻", "始终显示发送时间，点击可切换当前格式与完整日期时间",
                 Config.messageTimeAlways, "messageTimeAlways"));
@@ -827,8 +827,8 @@ final class SettingsPanel {
     }
 
     private static View peekModeRow(final Context ctx, final Tabs state) {
-        final String[] modes = {"原生显示", "默认折叠", "完全隐藏"};
-        final Ui.NavRow row = Ui.navRow(ctx, "消息速览", modes[Config.aiPeekMode], Ui.ACCENT, null);
+        final String[] modes = {"原生显示", "原地展开收起", "完全隐藏"};
+        final Ui.NavRow row = Ui.navRow(ctx, "AI 预览与速览", modes[Config.aiPeekMode], Ui.ACCENT, null);
         final Runnable update = new Runnable() {
             @Override public void run() {
                 if (!state.closed) Ui.textIfChanged(row.subtitle, modes[Config.aiPeekMode]);
@@ -843,7 +843,7 @@ final class SettingsPanel {
         };
         row.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) {
-                Ui.showDialog(new AlertDialog.Builder(ctx).setTitle("消息速览")
+                Ui.showDialog(new AlertDialog.Builder(ctx).setTitle("AI 预览与速览")
                         .setSingleChoiceItems(modes, Config.aiPeekMode, choose)
                         .setNegativeButton("取消", null));
             }

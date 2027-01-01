@@ -1,13 +1,28 @@
 package com.chekayo.feishuantirecall;
 
 import android.app.Activity;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.os.SystemClock;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ClickableSpan;
+import android.text.style.ReplacementSpan;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-/** 仅在测试包中复现已确认的容器层次。详情与关闭使用独立的点击计数器。 */
+import java.util.Arrays;
+import java.util.Collections;
+
+/**
+ * 复现飞书 8.1.12 聊天输入区速览卡片及消息下方预览后缀逻辑。
+ * 验证折叠态保留原生摘要 + ▾ 箭头、点击正文或箭头原地展开全文（不触发宿主详情页）、
+ * 引用链接与参考资料清单展示、收起/原生关闭、流式刷新及三态切换。
+ */
 final class MessagePeekTest {
     private static int checks;
 
@@ -22,11 +37,54 @@ final class MessagePeekTest {
         return id;
     }
 
+    private static void tap(View view) {
+        long down = SystemClock.uptimeMillis();
+        MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, 12f, 12f, 0);
+        MotionEvent evUp = MotionEvent.obtain(down, down + 40, MotionEvent.ACTION_UP, 12f, 12f, 0);
+        try {
+            view.dispatchTouchEvent(evDown);
+            view.dispatchTouchEvent(evUp);
+        } finally {
+            evDown.recycle();
+            evUp.recycle();
+        }
+    }
+
     static int run(Activity activity) {
         checks = 0;
-        check(AiPeekBlock.isPeekText(" 消息速览：模拟") && AiPeekBlock.isPeekText("消息预览: 模拟")
-                && !AiPeekBlock.isPeekText("消息速览设置") && !AiPeekBlock.isPeekText("豆包总结"),
+        check(AiPeekBlock.isPeekText(" 消息速览：模拟")
+                && AiPeekBlock.isPeekText("消息预览: 模拟")
+                && AiPeekBlock.isPeekText("豆包工作：模拟")
+                && AiPeekBlock.isPeekText("相关知识：模拟")
+                && !AiPeekBlock.isPeekText("消息速览设置")
+                && !AiPeekBlock.isPeekText("豆包总结"),
                 "title boundaries");
+
+        // 1) 验证消息下方 EllipsizeAddSuffixView 折叠态后缀：去掉「查看」，保留 ▾ 与原生 × ClickableSpan
+        final int[] suffixCloseClicks = {0};
+        SpannableStringBuilder nativeSuffix = new SpannableStringBuilder("查看$");
+        ClickableSpan nativeCloseSpan = new ClickableSpan() {
+            @Override public void onClick(View widget) { suffixCloseClicks[0]++; }
+        };
+        ReplacementSpan closeIconSpan = new ReplacementSpan() {
+            @Override public int getSize(Paint paint, CharSequence text, int start, int end, Paint.FontMetricsInt fm) {
+                return 24;
+            }
+            @Override public void draw(Canvas canvas, CharSequence text, int start, int end,
+                                       float x, int top, int y, int bottom, Paint paint) { }
+        };
+        nativeSuffix.setSpan(closeIconSpan, 2, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        nativeSuffix.setSpan(nativeCloseSpan, 2, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        CharSequence compact = RelatedKnowledgeBlock.buildCompactFoldedSuffix(activity, nativeSuffix);
+        String compactText = compact.toString();
+        check(!compactText.contains("查看") && compactText.contains("▾"), "folded suffix strips 查看 and shows arrow");
+        check(compact instanceof Spanned, "folded suffix remains spanned");
+        ClickableSpan[] preserved = ((Spanned) compact).getSpans(0, compact.length(), ClickableSpan.class);
+        check(preserved != null && preserved.length == 1 && preserved[0] == nativeCloseSpan, "native close span preserved");
+        preserved[0].onClick(new View(activity));
+        check(suffixCloseClicks[0] == 1, "preserved close span still fires native close");
+
+        // 2) 验证输入框上方预览：折叠态保留紧凑原生卡片 + ▾，原地展开富文本 + 引用清单，不触发宿主详情
         int saved = Config.aiPeekMode;
         ViewGroup root = activity.findViewById(android.R.id.content);
         LinearLayout input = new LinearLayout(activity);
@@ -36,7 +94,6 @@ final class MessagePeekTest {
         input.addView(shell);
         LinearLayout card = new LinearLayout(activity);
         FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(-1, -2);
-        layout.topMargin = 3;
         shell.addView(card, layout);
         LinearLayout body = new LinearLayout(activity);
         card.addView(body);
@@ -45,67 +102,102 @@ final class MessagePeekTest {
         View close = new View(activity);
         close.setId(id(activity, "ai_smart_reply_close_layout"));
         card.addView(close);
-        int[] clicks = {0, 0};
-        body.setOnClickListener(v -> clicks[0]++);
-        close.setOnClickListener(v -> clicks[1]++);
+
+        final int[] clicks = {0, 0};
+        body.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { clicks[0]++; }
+        });
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { clicks[1]++; }
+        });
         root.addView(input);
+
+        AiRichContent.Payload samplePayload = new AiRichContent.Payload(
+                "完整总结正文第一段 [1]\n第二段关键结论 [2]",
+                Arrays.asList(
+                        new AiRichContent.LinkSpan(10, 13, "lark://client/chat/open?id=1", true),
+                        new AiRichContent.LinkSpan(22, 25, "lark://client/chat/open?id=2", true)
+                ),
+                Collections.<AiRichContent.StyleRange>emptyList(),
+                Arrays.asList(
+                        new AiRichContent.RefItem("参考消息一", "lark://client/chat/open?id=1"),
+                        new AiRichContent.RefItem("参考文档二", "lark://client/chat/open?id=2")
+                ));
+
         try {
             Config.aiPeekMode = Config.PEEK_FOLDED;
-            text.setText("消息速览：模拟内容");
-            AiPeekBlock.bind(text);
+            text.setText("消息速览：模拟截断预览");
+            AiPeekBlock.bind(text, samplePayload);
             check(shell.getChildCount() == 1 && card.isShown(), "unrelated container untouched");
+
             shell.setId(id(activity, "ai_smart_reply_container"));
-            AiPeekBlock.bind(text);
-            AiPeekBlock.bind(text);
-            check(shell.getChildCount() == 2 && !card.isShown(), "exactly one folded header");
-            ViewGroup bar = (ViewGroup) shell.getChildAt(1);
-            View toggle = bar.getChildAt(0);
-            View detail = bar.getChildAt(1);
-            check("查看详情".contentEquals(((TextView) detail).getText())
-                    && "展开消息速览".contentEquals(toggle.getContentDescription()), "action labels");
-            detail.performClick();
-            check(clicks[0] == 1 && clicks[1] == 0 && !card.isShown(), "detail opens original target only");
-            toggle.performClick();
-            check(card.isShown() && layout.topMargin > 3 && close.isShown(), "expanded body clears header");
+            AiPeekBlock.bind(text, samplePayload);
+            AiPeekBlock.bind(text, samplePayload);
+            TextView arrow = AiPeekBlock.expandArrowFor(text);
+            check(arrow != null && arrow.isShown() && card.isShown() && close.isShown(),
+                    "folded state keeps compact native preview + arrow + native close");
+            check("展开预览".contentEquals(arrow.getContentDescription()), "arrow accessibility label");
+
+            // 点击正文原地展开，不触发宿主详情页点击
+            tap(body);
+            AiRichContent.ExpandedPanel panel = AiPeekBlock.expandedPanelFor(text);
+            check(panel != null && panel.isShown() && !card.isShown() && !arrow.isShown(),
+                    "body tap expands in-place without triggering native detail");
+            check(clicks[0] == 0 && clicks[1] == 0, "native detail and close not triggered on expand");
+            check(panel.bodyView().getText().toString().contains("第二段关键结论"), "expanded shows full text");
+            ClickableSpan[] bodySpans = ((Spanned) panel.bodyView().getText()).getSpans(
+                    0, panel.bodyView().getText().length(), ClickableSpan.class);
+            check(bodySpans != null && bodySpans.length == 2, "citation links [1][2] clickable in body");
+            check(panel.referenceSection().isShown() && panel.referenceListBox().getChildCount() == 2,
+                    "reference list rendered at bottom");
+
+            // 窄屏测量无崩溃且高度正常
             int width = View.MeasureSpec.makeMeasureSpec(Ui.dp(activity, 320), View.MeasureSpec.EXACTLY);
             shell.measure(width, View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
             shell.layout(0, 0, shell.getMeasuredWidth(), shell.getMeasuredHeight());
-            check(bar.getBottom() <= card.getTop() && card.getHeight() > 0 && bar.getHeight() > 0,
-                    "header and expanded body do not overlap");
-            check("收起消息速览".contentEquals(toggle.getContentDescription()), "expanded accessibility action");
-            text.setText("消息速览：更新内容");
-            AiPeekBlock.bind(text);
-            check(card.isShown() && shell.getChildCount() == 2, "streaming update preserves expansion");
-            body.performClick();
-            close.performClick();
-            check(clicks[0] == 2 && clicks[1] == 1, "native listeners preserved");
-            toggle.performClick();
-            check(!card.isShown() && layout.topMargin == 3, "refold resets margin");
+            check(panel.getHeight() > 0 && panel.getWidth() > 0, "expanded panel lays out cleanly");
+
+            // 流式更新保持展开态且刷新全文
+            AiRichContent.Payload updatedPayload = new AiRichContent.Payload(
+                    "流式更新后的完整正文", null, null, null);
+            text.setText("消息速览：流式更新中");
+            AiPeekBlock.bind(text, updatedPayload);
+            check(panel.isShown() && panel.bodyView().getText().toString().contains("流式更新后的完整正文"),
+                    "streaming update preserves expansion and refreshes text");
+
+            // 点击 ▴ 收起回紧凑预览
+            panel.collapseButton().performClick();
+            check(!panel.isShown() && card.isShown() && arrow.isShown(), "collapse returns to compact native preview");
+
+            // 点击 ▾ 再次展开，再点面板内 × 触发宿主原生关闭
+            arrow.performClick();
+            check(panel.isShown(), "arrow re-expands");
+            panel.closeButton().performClick();
+            check(clicks[1] == 1 && !panel.isShown(), "expanded close delegates to native close");
+
+            // 宿主关闭后再恢复时重置为折叠态
             card.setVisibility(AiPeekBlock.beforeVisibility(card, View.GONE));
-            check(!bar.isShown(), "native dismissal hides header");
+            check(!arrow.isShown() && !panel.isShown(), "native dismissal hides overlays");
             card.setVisibility(AiPeekBlock.beforeVisibility(card, View.VISIBLE));
-            check(bar.isShown() && !card.isShown(), "newly visible host card resets expansion");
-            card.setVisibility(AiPeekBlock.beforeVisibility(card, View.GONE));
+            check(card.isShown() && arrow.isShown() && !panel.isShown(), "host re-show starts folded");
+
+            // 切换为原生显示：不再拦截点击，恢复原生行为
             Config.aiPeekMode = Config.PEEK_NATIVE;
-            AiPeekBlock.bind(text);
-            check(!card.isShown() && !bar.isShown(), "dismissed card stays dismissed");
-            card.setVisibility(AiPeekBlock.beforeVisibility(card, View.VISIBLE));
-            check(card.isShown() && layout.topMargin == 3, "native mode renders original");
+            AiPeekBlock.bind(text, updatedPayload);
+            check(card.isShown() && !arrow.isShown() && !panel.isShown(), "native mode renders original");
+            body.performClick();
+            check(clicks[0] == 1, "native mode keeps original click listener");
+
+            // 切换为完全隐藏
             Config.aiPeekMode = Config.PEEK_HIDDEN;
-            AiPeekBlock.bind(text);
-            check(!card.isShown() && !bar.isShown() && "消息速览：更新内容".contentEquals(text.getText()),
-                    "hide retains original text");
+            AiPeekBlock.bind(text, updatedPayload);
+            check(!card.isShown() && !arrow.isShown() && !panel.isShown(), "hidden mode hides card and overlays");
+
+            // 复用为无关文案时彻底释放
             Config.aiPeekMode = Config.PEEK_FOLDED;
-            AiPeekBlock.bind(text);
-            check(bar.isShown() && !card.isShown(), "switch from hidden to folded");
-            text.setText("豆包总结：独立卡片");
-            AiPeekBlock.bind(text);
-            check(card.isShown() && !bar.isShown() && layout.topMargin == 3, "reuse restores original");
-            detail.performClick();
-            check(clicks[0] == 2, "removed header cannot open stale detail");
             text.setText("消息速览设置");
-            AiPeekBlock.bind(text);
-            check(card.isShown() && !bar.isShown(), "unrelated title untouched");
+            AiPeekBlock.bind(text, null);
+            check(card.isShown() && AiPeekBlock.expandArrowFor(text) == null, "unrelated title untouched");
             return checks;
         } finally {
             Config.aiPeekMode = saved;
